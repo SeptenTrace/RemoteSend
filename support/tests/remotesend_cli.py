@@ -3,19 +3,24 @@
 
     cargo build --locked -p remotesend --release
     python3 support/tests/remotesend_cli.py
+    python3 support/tests/remotesend_cli.py --ipv6-only
     python3 support/tests/remotesend_cli.py --relay-only
 
 By default both endpoints run on this host with --relay off. A non-loopback
-network interface is required. The opt-in relay smoke sends only three bytes.
+network interface is required. --ipv6-only skips hosts without a usable local
+IPv6 address. The opt-in relay smoke sends only three bytes.
 """
 
 import argparse
 import asyncio
+import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import signal
+import socket
 import sys
 import tempfile
 from contextlib import asynccontextmanager
@@ -42,17 +47,53 @@ def event(line, success=True):
     return obj
 
 
+class NoLocalIPv6(Exception):
+    """The opt-in IPv6 check needs a non-loopback unicast address."""
+
+
+def local_ipv6(hint):
+    address = hint.get("Ip", "")
+    if not address.startswith("["):
+        return False
+    ip = ipaddress.IPv6Address(address[1:].split("]", 1)[0])
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.ipv4_mapped:
+        return False
+    try:
+        # Accept only addresses assigned to this host. Never probe the Internet.
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+            sock.bind((str(ip), 0))
+        return True
+    except OSError:
+        return False
+
+
+def ipv6_invitation(ticket):
+    check(ticket.startswith("rs1_"), "Unexpected invitation format")
+    body = ticket[4:]
+    data = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    hints = [hint for hint in data["addr"]["addrs"] if local_ipv6(hint)]
+    if not hints:
+        raise NoLocalIPv6
+    data["addr"]["addrs"] = hints
+    encoded = base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+    return "rs1_" + encoded, hints
+
+
 class Profile:
     def __init__(self, root, name, args):
         self.inbox = root / name / "inbox"
+        self.home = root / name / "profile"
         self.route = "relay" if args.relay_only else "direct"
+        self.paths = ("relay",) if args.relay_only else ("ipv4", "ipv6")
+        if getattr(args, "ipv6_only", False):
+            self.paths = ("ipv6",)
         self.base = [
             args.binary,
             "--json",
             "--name",
             name,
             "--home",
-            root / name / "profile",
+            self.home,
             "--inbox",
             self.inbox,
             "--relay",
@@ -60,6 +101,9 @@ class Profile:
         ]
         if args.relay_only:
             self.base.append("--relay-only")
+
+    def check_path(self, result):
+        check(result["route"] == self.route and result["path"] in self.paths, "Unexpected selected path")
 
     @classmethod
     async def create(cls, root, name, args):
@@ -113,7 +157,18 @@ async def online(sender, receiver):
     peer = status["peers"][0]
     check(peer["id"] == receiver.id and peer["name"] == "手机", "Lost pairing or alias")
     check(peer["auto_accept"] is False, "Trust leaked to the opposite direction")
-    check(peer["online"] is True and peer["route"] == receiver.route, "Wrong device status or route")
+    check(peer["online"] is True, "Wrong device status")
+    receiver.check_path(peer)
+
+
+async def probe(sender, receiver):
+    check(not sender.inbox.exists() and not any(receiver.inbox.iterdir()), "Expected empty inboxes")
+    result = await sender.run("probe", "--to", "手机", "--wait", "2")
+    check(result["peer"] == receiver.id, "Probe resolved the wrong device")
+    receiver.check_path(result)
+    check(result["initial_path"] in (*receiver.paths, "unknown"), "Unexpected initial path")
+    check(type(result["elapsed_ms"]) is int and result["elapsed_ms"] >= 0, "Invalid probe timing")
+    check(not sender.inbox.exists() and not any(receiver.inbox.iterdir()), "Probe wrote to an inbox")
 
 
 async def denied(sender, receiver, source):
@@ -132,7 +187,8 @@ VECTORS = {
 async def verify_delivery(sender, receiver, paths, *, retry=False):
     target = "手机" if retry or receiver.route == "relay" else receiver.id
     result = await sender.run("send", "--to", target, "--", *paths)
-    check(result["peer"] == receiver.id and result["route"] == receiver.route, "Wrong delivery route")
+    check(result["peer"] == receiver.id, "Wrong delivery peer")
+    receiver.check_path(result)
     check(len(result["files"]) == len(paths), "Incomplete receipt list")
     total = 0
     for src, receipt in zip(paths, result["files"]):
@@ -161,17 +217,17 @@ async def deliver(sender, receiver, listener, paths, *, retry=False):
     while True:
         rows = await receive_event(listener, receiver)
         check(all(row["state"] != "failed" for row in rows), "Receiver reported failure")
+        for row in rows:
+            if row["state"] == "active" and row["route"] == "unknown":
+                check(row["path"] == "unknown", "Unexpected path before transfer")
+            else:
+                receiver.check_path(row)
         complete = [row for row in rows if row["state"] == "complete"]
         if complete:
-            check(
-                {row["name"] for row in complete} == {p.name for p in paths}, "Incomplete receive event"
-            )
+            check({row["name"] for row in complete} == {p.name for p in paths}, "Incomplete receive event")
             check(
                 all(
-                    row["peer"] == sender.id
-                    and row["direction"] == "receive"
-                    and row["route"] == receiver.route
-                    and row["done"] == row["total"]
+                    row["peer"] == sender.id and row["direction"] == "receive" and row["done"] == row["total"]
                     for row in complete
                 ),
                 "Wrong receiver progress",
@@ -180,19 +236,29 @@ async def deliver(sender, receiver, listener, paths, *, retry=False):
 
 
 async def smoke(root, args):
+    if args.ipv6_only and not socket.has_ipv6:
+        raise NoLocalIPv6
     route = "relay" if args.relay_only else "direct"
-    print(f"Checking {route} pairing, online status and transfer permissions", flush=True)
+    if args.ipv6_only:
+        route = "IPv6 direct"
+    print(f"Checking {route} pairing, path probes and transfer permissions", flush=True)
     sender = await Profile.create(root, "Desktop", args)
     receiver = await Profile.create(root, "Phone", args)
     check(sender.id != receiver.id, "Expected distinct identities")
     sample = root / "测试 🎴.txt"
     sample.write_bytes(b"abc")
-    if not args.relay_only:
+    if not args.relay_only and not args.ipv6_only:
+        await sender.run("probe", "--wait", "2", code=2)
+        for wait in ("0", "9"):
+            await sender.run("probe", "--to", "手机", "--wait", wait, code=2)
+        for wait in ("1", "8"):
+            await sender.run("probe", "--to", "手机", "--wait", wait, code=1)
         await sender.run("send", "--to", "手机", code=2)
         await sender.run("pair", ticket="invalid-invitation", code=1)
         await sender.run("send", "--to", "手机", sample, code=1)
 
-    flags = ["--auto-accept"] if args.relay_only else []
+    auto_accept = args.relay_only or args.ipv6_only
+    flags = ["--auto-accept"] if auto_accept else []
     async with receiver.process("invite", "--receive", *flags) as listener:
         invitation = event(await listener.stdout.readline())
         check(
@@ -201,22 +267,34 @@ async def smoke(root, args):
         )
         ticket = invitation["ticket"]
         check(isinstance(ticket, str) and ticket, "Missing invitation")
+        if args.ipv6_only:
+            ticket, hints = ipv6_invitation(ticket)
         paired = await sender.run("pair", "--as", "手机", ticket=ticket)
-        check(
-            paired["id"] == receiver.id
-            and paired["name"] == "手机"
-            and paired["route"] == receiver.route,
-            "Wrong pairing result",
-        )
+        check(paired["id"] == receiver.id and paired["name"] == "手机", "Wrong pairing result")
+        receiver.check_path(paired)
+        if args.ipv6_only:
+            # Pairing returns fresh dual-stack hints. Keep only local IPv6
+            # candidates in the stopped, disposable sender before reopening it.
+            db = sender.home / "devices.json"
+            state = json.loads(db.read_bytes())
+            state["peers"][receiver.id]["addr"]["addrs"] = hints
+            db.write_text(json.dumps(state), encoding="utf-8")
         accepted = event(await listener.stdout.readline())
         check(accepted["event"] == "paired" and len(accepted["peers"]) == 1, "Missing pairing")
         peer = accepted["peers"][0]
         check(
-            peer["id"] == sender.id and peer["auto_accept"] is args.relay_only,
+            peer["id"] == sender.id and peer["auto_accept"] is auto_accept,
             "Wrong incoming permission",
         )
+        receiver.check_path(peer)
         await receive_event(listener, receiver)
         await online(sender, receiver)
+        await probe(sender, receiver)
+        if args.ipv6_only:
+            binary = root / "IPv6.bin"
+            binary.write_bytes(bytes(range(256)) * 8193)
+            await deliver(sender, receiver, listener, [sample, binary])
+            return
         if args.relay_only:
             await deliver(sender, receiver, listener, [sample])
             return
@@ -263,7 +341,9 @@ if __name__ == "__main__":
     )
     binary = "remotesend.exe" if os.name == "nt" else "remotesend"
     parser.add_argument("--binary", type=Path, default=Path("target/release") / binary)
-    parser.add_argument("--relay-only", action="store_true", help="Run only the opt-in network test")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--relay-only", action="store_true", help="Run only the opt-in network test")
+    mode.add_argument("--ipv6-only", action="store_true", help="Limit direct hints to usable local IPv6")
     parser.add_argument("--relay", help="off (default), or auto / a trusted HTTPS URL with --relay-only")
     options = parser.parse_args()
     options.relay = options.relay or ("auto" if options.relay_only else "off")
@@ -276,6 +356,9 @@ if __name__ == "__main__":
     options.binary = options.binary.resolve()
     try:
         asyncio.run(main(options))
+    except NoLocalIPv6:
+        print("SKIP: no usable non-link-local IPv6 address advertised on this host")
+        sys.exit(0)
     except Failure as exc:
         sys.exit(f"FAIL: {exc}")
     except (asyncio.CancelledError, KeyboardInterrupt):

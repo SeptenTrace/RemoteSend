@@ -209,3 +209,50 @@ async fn outbound_commands_never_enable_trusted_uploads() -> Result<()> {
     a.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn probe_requires_pairing_and_never_requests_or_writes_a_file() -> Result<()> {
+    use remotesend::Incoming;
+    let dir = tempdir()?;
+    let sender =
+        Node::start_with_policy(config(dir.path(), "desktop"), false, Incoming::Disabled).await?;
+    let receiver = Node::start(config(dir.path(), "phone"), false).await?;
+    let wait = Duration::from_secs(2);
+    let id = receiver.id().to_string();
+    assert!(sender.probe(&id, wait).await.is_err());
+    let paired = sender
+        .pair(&ticket(&receiver, false).await?, "mobile", false)
+        .await?;
+    assert!(matches!(paired["path"].as_str(), Some("ipv4" | "ipv6")));
+    assert!(sender.probe(&id, Duration::from_secs(9)).await.is_err());
+
+    for target in ["mobile", id.as_str()] {
+        let report = sender.probe(target, wait).await?;
+        assert_eq!(report["peer"], id);
+        assert_eq!(report["route"], "direct");
+        assert!(matches!(report["path"].as_str(), Some("ipv4" | "ipv6")));
+        assert!(matches!(
+            report["initial_path"].as_str(),
+            Some("ipv4" | "ipv6" | "unknown")
+        ));
+        assert!(report["elapsed_ms"].is_u64());
+        assert!(report.get("files").is_none());
+    }
+    for node in [&sender, &receiver] {
+        let state = node.status();
+        assert_eq!(state["peers"][0]["online"], true);
+        assert!(matches!(
+            state["peers"][0]["path"].as_str(),
+            Some("ipv4" | "ipv6")
+        ));
+        assert!(state["pending"].as_array().unwrap().is_empty());
+        assert!(state["transfers"].as_array().unwrap().is_empty());
+    }
+    receiver.change("desktop", None)?;
+    assert!(sender.probe("mobile", wait).await.is_err());
+    assert!(!sender.config.inbox.exists());
+    assert!(std::fs::read_dir(&receiver.config.inbox)?.next().is_none());
+    sender.close().await;
+    receiver.close().await;
+    Ok(())
+}
