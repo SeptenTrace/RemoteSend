@@ -64,6 +64,11 @@ Future<bool> requestLocalNetworkPermissionAndroid() async {
   }
 }
 
+/// The native side resolves the basename under the app-owned inbox and grants read-only access.
+Future<void> launchRemoteInboxFile({required String name, required bool share}) async {
+  await _methodChannel.invokeMethod<void>('launchRemoteInboxFile', {'name': name, 'share': share});
+}
+
 Future<void> openContentUri({
   required String uri,
 }) async {

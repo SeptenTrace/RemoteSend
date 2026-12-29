@@ -2,6 +2,7 @@ package org.localsend.localsend_app
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ClipData
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
@@ -13,7 +14,10 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.Settings
+import android.system.Os
+import android.system.OsConstants
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
@@ -108,6 +112,8 @@ class MainActivity : FlutterActivity() {
 
                 "scanFile" -> handleScanFile(call, result)
 
+                "launchRemoteInboxFile" -> launchRemoteInboxFile(call, result)
+
                 "openContentUri" -> {
                     openUri(context, call.argument<String>("uri")!!)
                     result.success(null)
@@ -170,6 +176,49 @@ class MainActivity : FlutterActivity() {
     private fun isAnimationsEnabled() : Boolean {
         return Settings.Global.getFloat(this.getContentResolver(),
             Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f) != 0.0f;
+    }
+
+    // Only an explicit user action may grant read access to a single published file.
+    // Never accept a path, a provider authority, or a content URI from the caller.
+    private fun launchRemoteInboxFile(call: MethodCall, result: MethodChannel.Result) {
+        val name = call.argument<String>("name")
+        val share = call.argument<Boolean>("share") == true
+        if (name.isNullOrEmpty() || name == "." || name == ".." ||
+            name.equals(".remotesend-v1", ignoreCase = true) ||
+            name.any { it == '/' || it == '\\' || it.isISOControl() }
+        ) {
+            result.error("INVALID_ARGUMENT", "Expected a file name in the inbox", null)
+            return
+        }
+
+        try {
+            val inbox = File(filesDir, "RemoteSend")
+            val file = File(inbox, name)
+            require(OsConstants.S_ISDIR(Os.lstat(inbox.path).st_mode))
+            val stat = Os.lstat(file.path)
+            require(OsConstants.S_ISREG(stat.st_mode) && stat.st_nlink == 1L)
+            require(file.canonicalFile.parentFile == inbox.canonicalFile)
+
+            // Reuse the non-exported provider registered by open_file_android,
+            // but limit the URI grant to the selected target and read access.
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileProvider.com.crazecoder.openfile", file)
+            val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+            val action = if (share) Intent.ACTION_SEND else Intent.ACTION_VIEW
+            val intent = Intent(action).apply {
+                if (share) {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = ClipData.newRawUri("RemoteSend", uri)
+                } else {
+                    setDataAndType(uri, mime)
+                }
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(if (share) Intent.createChooser(intent, null) else intent)
+            result.success(null)
+        } catch (_: Exception) {
+            result.error("FILE_UNAVAILABLE", "The file or a compatible application is unavailable", null)
+        }
     }
 
     private fun handleScanFile(call: MethodCall, result: MethodChannel.Result) {

@@ -288,13 +288,50 @@ void main() {
     session.dispose();
   });
 
+  testWidgets('Android grants access by inbox basename only, even for dotfiles', (tester) async {
+    const channel = MethodChannel('org.localsend.localsend_app/localsend');
+    final calls = <MethodCall>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return null;
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.android),
+        home: const Scaffold(body: Text('open')),
+      ),
+    );
+    final context = tester.element(find.text('open'));
+    await tester.runAsync(() async {
+      final inbox = await Directory.systemTemp.createTemp('rs-share-test');
+      try {
+        await File('${inbox.path}/.env').writeAsString('test');
+        await openReceivedFile(context, inbox.path, '.env', share: true);
+        await openReceivedFile(context, inbox.path, '.env');
+        await openReceivedFile(context, inbox.path, '../.env', share: true);
+        await openReceivedFile(context, inbox.path, '.remotesend-v1', share: true);
+      } finally {
+        await inbox.delete(recursive: true);
+      }
+    });
+    expect(calls.map((call) => call.method), ['launchRemoteInboxFile', 'launchRemoteInboxFile']);
+    expect(calls.map((call) => call.arguments), [
+      {'name': '.env', 'share': true},
+      {'name': '.env', 'share': false},
+    ]);
+  });
+
   test('opening received files allows dotfiles and rejects traversal, private state and symlinks', () async {
     final root = await Directory.systemTemp.createTemp('rs-inbox-test');
     addTearDown(() => root.delete(recursive: true));
     final file = await File('${root.path}/photo.jpg').writeAsString('ok');
     await File('${root.path}/.gitignore').writeAsString('hidden');
     await File('${root.path}/.remotesend-v1').writeAsString('private');
-    if (!Platform.isWindows) await Link('${root.path}/alias').create(file.path);
+    if (!Platform.isWindows) {
+      await Link('${root.path}/alias').create(file.path);
+      final linkedRoot = await Link('${root.path}/linked-root').create(root.path);
+      expect(await isReceivedFile(linkedRoot.path, 'photo.jpg'), isFalse);
+    }
     expect(await isReceivedFile(root.path, 'photo.jpg'), isTrue);
     expect(await isReceivedFile(root.path, '.gitignore'), isTrue);
     for (final name in ['.remotesend-v1', '.', '..', 'alias', 'photo.jpg/more', '../photo.jpg', '..\\photo.jpg', file.path]) {

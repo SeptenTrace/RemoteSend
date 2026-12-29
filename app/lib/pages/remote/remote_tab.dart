@@ -446,6 +446,7 @@ class _TransferTile extends StatelessWidget {
               Expanded(
                 child: Text(name, style: Theme.of(context).textTheme.titleSmall, maxLines: 2, overflow: TextOverflow.ellipsis),
               ),
+              if (incoming && complete && Theme.of(context).platform == TargetPlatform.android) ShareReceivedFile(inbox: state.inbox, name: name),
               if (incoming && complete)
                 IconButton(
                   tooltip: tr('Open file', '打开文件'),
