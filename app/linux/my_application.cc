@@ -52,15 +52,15 @@ static const char kSoftwareRenderingFile[] = "software_rendering";
 static const char kRenderCheckFile[] = "render_check";
 static const guint kRenderCheckSeconds = 3;
 
-// Returns the directory next to the executable in portable mode (settings.json
+// Returns the directory next to the executable in portable mode (remotesend.settings.json
 // next to the executable, see shared_preferences_portable.dart), otherwise the
-// app's data directory (~/.local/share/org.localsend.localsend_app).
+// app's data directory (~/.local/share/io.github.septentrace.remotesend).
 static gchar* get_state_dir() {
   g_autofree gchar* exe = g_file_read_link("/proc/self/exe", nullptr);
   if (exe != nullptr) {
     gchar* exe_dir = g_path_get_dirname(exe);
     g_autofree gchar* portable_settings =
-        g_build_filename(exe_dir, "settings.json", nullptr);
+        g_build_filename(exe_dir, "remotesend.settings.json", nullptr);
     if (g_file_test(portable_settings, G_FILE_TEST_EXISTS)) {
       return exe_dir;
     }
@@ -282,11 +282,11 @@ static void my_application_activate(GApplication* application) {
   if (GTK_CSD && strcmp(GTK_CSD, "1") == 0) {
     GtkHeaderBar* header_bar = GTK_HEADER_BAR(gtk_header_bar_new());
     gtk_widget_show(GTK_WIDGET(header_bar));
-    gtk_header_bar_set_title(header_bar, "LocalSend");
+    gtk_header_bar_set_title(header_bar, "RemoteSend");
     gtk_header_bar_set_show_close_button(header_bar, TRUE);
     gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
   } else {
-    gtk_window_set_title(window, "LocalSend");
+    gtk_window_set_title(window, "RemoteSend");
   }
 
   gtk_window_set_default_size(window, 400, 500);
@@ -382,7 +382,7 @@ MyApplication* my_application_new() {
   // the application to be recognized beyond its binary name.
   g_set_prgname(APPLICATION_ID);
   // Use a readable application name for the system tray.
-  g_set_application_name("LocalSend");
+  g_set_application_name("RemoteSend");
 
   return MY_APPLICATION(g_object_new(my_application_get_type(),
                                      "application-id", APPLICATION_ID,

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=RemoteSend
+Exec=remotesend_app
+Icon=remotesend
+Type=Application
+Terminal=false
+Categories=Utility;
+Comment=Transfer files on local networks and between paired devices
+StartupWMClass=io.github.septentrace.remotesend
