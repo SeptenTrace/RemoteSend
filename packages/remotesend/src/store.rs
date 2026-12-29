@@ -16,6 +16,10 @@ pub(crate) struct Peer {
     pub name: String,
     pub addr: EndpointAddr,
     pub auto_accept: bool,
+    // Cancellation invalidates any in-flight reconnect, even across process
+    // restarts. This counter never replaces authentication or the grant.
+    #[serde(default)]
+    pub resume_epoch: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

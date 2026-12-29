@@ -3,6 +3,7 @@ mod activity;
 mod path;
 mod store;
 pub mod transfer;
+mod upload;
 mod wire;
 use activity::{Activity, Job};
 use anyhow::{Context, Result, bail, ensure};
@@ -27,6 +28,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use transfer::Summary;
+pub use upload::DirectRequired;
 use wire::{ALPN, Hello, Reply, Ticket};
 
 const INVITE: Duration = Duration::from_secs(300);
@@ -392,6 +394,7 @@ impl Node {
             addr,
             name,
             auto_accept: inv.auto,
+            resume_epoch: rand::random(),
         };
         Self::remember(&mut access, peer)?;
         access.invite = None;
@@ -406,7 +409,7 @@ impl Node {
         );
         let conn = timeout(CONNECT, self.ep.connect(addr, ALPN))
             .await
-            .context("device did not answer")??;
+            .context(upload::ConnectTimeout)??;
         Ok(conn)
     }
 
@@ -438,7 +441,7 @@ impl Node {
             "request denied or invitation expired"
         );
         let advertised = match (&hello, &reply) {
-            (Hello::Ping { refresh_ipv6: true }, Reply::Ok { ipv6 }) => ipv6.as_slice(),
+            (Hello::Ping { refresh_ipv6: true }, Reply::Ok { ipv6, .. }) => ipv6.as_slice(),
             _ => &[],
         };
         self.observe(&conn, advertised);
@@ -471,6 +474,7 @@ impl Node {
             addr: self.clean(addr)?,
             name: name.clone(),
             auto_accept: auto,
+            resume_epoch: rand::random(),
         };
         let mut a = self.access.lock().unwrap();
         Self::remember(&mut a, peer)?;
@@ -535,7 +539,11 @@ impl Node {
         let id = a.db.resolve(peer)?.addr.id;
         a.db.update(|d| {
             if let Some(value) = auto {
-                d.peers.get_mut(&id).unwrap().auto_accept = value;
+                let peer = d.peers.get_mut(&id).unwrap();
+                if peer.auto_accept != value {
+                    peer.resume_epoch = peer.resume_epoch.wrapping_add(1);
+                    peer.auto_accept = value;
+                }
             } else {
                 d.peers.remove(&id);
             }
@@ -559,7 +567,12 @@ impl Node {
         let id = a.db.resolve(peer)?.addr.id;
         a.pending.retain(|_, req| req.peer != id);
         self.activity.lock().unwrap().cancel(id);
-        Ok(())
+        // A dropped network can also lose the remote cancellation signal.
+        // Retire the generation before an automatic reconnect can arrive.
+        let peer = a.db.state.peers.get_mut(&id).unwrap();
+        peer.resume_epoch = peer.resume_epoch.wrapping_add(1);
+        // Keep the local cancellation effective even on a storage failure.
+        a.db.update(|_| {})
     }
 
     pub fn decide(&self, id: &str, accept: bool) -> Result<()> {
@@ -576,19 +589,33 @@ impl Node {
             .map_err(|_| anyhow::anyhow!("request expired"))
     }
 
-    async fn approved(&self, id: EndpointId, conn: &Connection, summary: &Summary) -> bool {
+    async fn approve_upload(
+        &self,
+        id: EndpointId,
+        conn: &Connection,
+        summary: &Summary,
+        expected_epoch: Option<u64>,
+    ) -> Option<(Job, Option<u64>)> {
         let request = format!("{:032x}", rand::random::<u128>());
         let (tx, rx) = oneshot::channel();
         {
             let mut a = self.access.lock().unwrap();
-            let Some(peer) = a.db.state.peers.get(&id) else {
-                return false;
-            };
+            let peer = a.db.state.peers.get(&id)?;
+            if expected_epoch.is_some_and(|epoch| epoch != peer.resume_epoch) {
+                return None;
+            }
             if peer.auto_accept {
-                return true;
+                // Check the current grant and reserve the slot under the same
+                // lock. A reconnect can never trigger a second manual prompt.
+                let job =
+                    Job::begin(&self.activity, id, "receive", self.stop.child_token()).ok()?;
+                return Some((job, Some(peer.resume_epoch)));
+            }
+            if expected_epoch.is_some() {
+                return None;
             }
             if a.pending.len() >= 8 || a.pending.values().any(|req| req.peer == id) {
-                return false;
+                return None;
             }
             a.pending.insert(
                 request.clone(),
@@ -605,48 +632,17 @@ impl Node {
             _=self.stop.cancelled()=>false,
         };
         self.access.lock().unwrap().pending.remove(&request);
-        allow
+        if allow {
+            Some((self.job(id, "receive").ok()?, None))
+        } else {
+            None
+        }
     }
 
     fn job(&self, id: EndpointId, direction: &'static str) -> Result<Job> {
         let a = self.access.lock().unwrap();
         ensure!(a.db.state.peers.contains_key(&id), "unpaired device");
         Job::begin(&self.activity, id, direction, self.stop.child_token())
-    }
-
-    /// After abrupt network loss a receiver may still be draining the old
-    /// stream. Never retry a denial. Only retry an authenticated busy response.
-    async fn open_upload(
-        &self,
-        addr: EndpointAddr,
-        summary: Summary,
-    ) -> Result<(Connection, SendStream, RecvStream, Path)> {
-        let mut backoff = 1;
-        let start = Instant::now();
-        loop {
-            let conn = self.connect(addr.clone()).await?;
-            let initial = Path::selected(&conn);
-            let (conn, mut tx, rx, reply) = self
-                .request_on(
-                    conn,
-                    Hello::Send {
-                        summary: summary.clone(),
-                    },
-                    DECIDE + CONTROL,
-                )
-                .await?;
-            match reply {
-                Reply::Ok { .. } => return Ok((conn, tx, rx, initial)),
-                Reply::Busy if start.elapsed() < Duration::from_secs(60) => {
-                    let _ = tx.finish();
-                    drop((conn, rx, tx));
-                    sleep(Duration::from_secs(backoff)).await;
-                    backoff = (backoff * 2).min(8);
-                }
-                Reply::Busy => bail!("receiver is busy, retry the same files to resume"),
-                _ => bail!("unexpected response"),
-            }
-        }
     }
 
     /// Observe a paired connection without requesting a transfer. Send
@@ -695,50 +691,6 @@ impl Node {
         )
     }
 
-    pub async fn send(&self, peer: &str, paths: &[PathBuf]) -> Result<Value> {
-        let addr = self.access.lock().unwrap().db.resolve(peer)?.addr;
-        let summary = Summary::inspect(paths).await?;
-        let budget = if self.config.relay_only {
-            Duration::ZERO
-        } else if summary.bytes >= 4 * 1024 * 1024 {
-            Duration::from_secs(6)
-        } else {
-            Duration::from_millis(2500)
-        };
-        let job = self.job(addr.id, "send")?;
-        let result = tokio::select! {
-            biased;
-            _=job.stop.cancelled()=>Err(anyhow::anyhow!("transfer cancelled")),
-            result=self.open_upload(addr,summary)=>result,
-        };
-        let (conn, mut tx, mut rx, initial) = match result {
-            Ok(streams) => streams,
-            Err(error) => {
-                job.finish(&Err(anyhow::anyhow!("{error:#}")), None, &[]);
-                return Err(error);
-            }
-        };
-        let start = Instant::now();
-        let mut payload_path = None;
-        let mut file_paths = Vec::new();
-        let ready = async {
-            wait_direct(&conn, budget.saturating_sub(start.elapsed())).await;
-            payload_path = Some(Path::selected(&conn));
-        };
-        let outcome = tokio::select! {
-            biased;
-            _=job.stop.cancelled()=>Err(anyhow::anyhow!("transfer cancelled")),
-            result=transfer::send_when_ready(&mut rx, &mut tx, paths, job.progress(&conn), ready, || file_paths.push(Path::selected(&conn)))=>result,
-        };
-        let path = Path::selected(&conn);
-        let _ = tx.finish();
-        self.mark(&conn);
-        job.finish(&outcome, Some(&conn), &file_paths);
-        Ok(
-            json!({"peer":conn.remote_id().to_string(),"route":path.route(),"path":path,"initial_path":initial,"payload_path":payload_path,"files":outcome?}),
-        )
-    }
-
     async fn handle(&self, conn: Connection) -> Result<()> {
         let id = conn.remote_id();
         let (mut tx, mut rx) = timeout(CONTROL, conn.accept_bi()).await??;
@@ -762,21 +714,42 @@ impl Node {
                     } else {
                         Vec::new()
                     };
-                    Reply::Ok { ipv6 }
+                    Reply::Ok {
+                        ipv6,
+                        resume_epoch: None,
+                    }
                 } else {
                     Reply::Denied
                 }
             }
-            Hello::Send { .. } if self.incoming != Incoming::Receive => Reply::Denied,
-            Hello::Send { summary } => {
+            Hello::Send { .. } | Hello::Resume { .. } if self.incoming != Incoming::Receive => {
+                Reply::Denied
+            }
+            Hello::Resume { attempt, .. } if !(2..=upload::MAX_ATTEMPTS).contains(&attempt) => {
+                Reply::Denied
+            }
+            request => {
+                let (summary, attempt, epoch) = match request {
+                    Hello::Send { summary } => (summary, 1, None),
+                    Hello::Resume {
+                        summary,
+                        attempt,
+                        epoch,
+                    } => (summary, attempt, Some(epoch)),
+                    _ => unreachable!(),
+                };
                 summary.validate()?;
                 if self.activity.lock().unwrap().receiving(id) {
                     Reply::Busy
-                } else if !self.approved(id, &conn, &summary).await {
-                    Reply::Denied
-                } else if let Ok(slot) = self.job(id, "receive") {
+                } else if let Some((slot, resume_epoch)) =
+                    self.approve_upload(id, &conn, &summary, epoch).await
+                {
+                    slot.begin_attempt(attempt, false);
                     job = Some((slot, summary));
-                    Reply::Ok { ipv6: Vec::new() }
+                    Reply::Ok {
+                        ipv6: Vec::new(),
+                        resume_epoch,
+                    }
                 } else {
                     Reply::Denied
                 }
@@ -788,13 +761,12 @@ impl Node {
         timeout(CONTROL, wire::write(&mut tx, &reply)).await??;
         if let Some((job, summary)) = job {
             let peer = id.to_string();
-            let mut file_paths = Vec::new();
             let outcome = tokio::select! {
                 biased;
                 _=job.stop.cancelled()=>Err(anyhow::anyhow!("transfer cancelled")),
-                result=transfer::receive_checked(&mut rx,&mut tx,&self.config.inbox,&peer,job.progress(&conn),Some(&summary), || file_paths.push(Path::selected(&conn)))=>result,
+                result=transfer::receive_checked(&mut rx,&mut tx,&self.config.inbox,&peer,job.progress(&conn),Some(&summary), |file| job.record(file, Path::selected(&conn)))=>result,
             };
-            job.finish(&outcome, Some(&conn), &file_paths);
+            job.finish(outcome.as_ref().err());
             self.mark(&conn);
         }
         tx.finish()?;
@@ -1032,6 +1004,7 @@ mod tests {
                 name: "phone".into(),
                 addr: peer.addr(),
                 auto_accept: false,
+                resume_epoch: rand::random(),
             },
         )?;
         let answering = tokio::spawn(async move {
@@ -1049,7 +1022,14 @@ mod tests {
                 wire::read::<Hello>(&mut rx).await?,
                 Hello::Ping { .. }
             ));
-            wire::write(&mut tx, &Reply::Ok { ipv6: Vec::new() }).await?;
+            wire::write(
+                &mut tx,
+                &Reply::Ok {
+                    ipv6: Vec::new(),
+                    resume_epoch: None,
+                },
+            )
+            .await?;
             tx.finish()?;
             let _ = tx.stopped().await;
             Ok::<_, anyhow::Error>(())

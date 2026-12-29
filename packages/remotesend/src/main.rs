@@ -77,6 +77,9 @@ enum Cmd {
         /// Require a direct IPv6 path. Fail instead of falling back.
         #[arg(long)]
         ipv6_only: bool,
+        /// Allow relay-assisted setup but require direct IP before starting new payload on each connection.
+        #[arg(long)]
+        require_direct_start: bool,
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
@@ -128,7 +131,7 @@ async fn listen(node: &Arc<Node>, json_mode: bool, once: bool) -> Result<()> {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|r| r["state"] == "complete")
+                    .any(|r| r["state"] == "complete" && r["batch_complete"] == true)
             {
                 return Ok(());
             }
@@ -197,9 +200,16 @@ async fn run(args: &Args, node: &Arc<Node>) -> Result<()> {
             node.status()
         }
         Cmd::Probe { to, wait, .. } => node.probe(to, Duration::from_secs(*wait)).await?,
-        Cmd::Send { to, files, .. } => {
+        Cmd::Send {
+            to,
+            files,
+            require_direct_start,
+            ..
+        } => {
             let start = Instant::now();
-            let mut result = node.send(to, files).await?;
+            let mut result = node
+                .send_with_policy(to, files, *require_direct_start)
+                .await?;
             let bytes: u64 = result["files"]
                 .as_array()
                 .unwrap()
@@ -207,8 +217,9 @@ async fn run(args: &Args, node: &Arc<Node>) -> Result<()> {
                 .map(|f| f["size"].as_u64().unwrap() - f["resumed"].as_u64().unwrap())
                 .sum();
             result["bytes_sent"] = json!(bytes);
+            let written = result["payload_bytes_written"].as_u64().unwrap();
             result["bytes_per_second"] =
-                json!((bytes as f64 / start.elapsed().as_secs_f64()) as u64);
+                json!((written as f64 / start.elapsed().as_secs_f64()) as u64);
             result
         }
         Cmd::Receive { once } => return listen(node, j, *once).await,
@@ -288,7 +299,11 @@ async fn main() -> ExitCode {
     };
     if let Err(error) = execute(&args).await {
         if args.json {
-            println!("{}", json!({"ok":false,"error":format!("{error:#}")}));
+            let mut result = json!({"ok":false,"error":format!("{error:#}")});
+            if error.is::<remotesend::DirectRequired>() {
+                result["code"] = json!("direct_required");
+            }
+            println!("{result}");
         } else {
             eprintln!("RemoteSend: {error:#}");
         }

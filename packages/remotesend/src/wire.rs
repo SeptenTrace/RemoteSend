@@ -45,6 +45,13 @@ pub enum Hello {
     Send {
         summary: crate::transfer::Summary,
     },
+    // A separate variant keeps automatic reconnects fail-closed even if
+    // the receiving process was replaced by an older binary.
+    Resume {
+        summary: crate::transfer::Summary,
+        attempt: u8,
+        epoch: u64,
+    },
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
@@ -52,6 +59,8 @@ pub enum Reply {
     Ok {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ipv6: Vec<SocketAddrV6>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_epoch: Option<u64>,
     },
     Paired {
         name: String,
@@ -98,6 +107,7 @@ mod tests {
         let ping = serde_json::to_value(Hello::Ping { refresh_ipv6: true }).unwrap();
         let reply = serde_json::to_value(Reply::Ok {
             ipv6: vec!["[2001:db8::1]:99".parse().unwrap()],
+            resume_epoch: Some(3),
         })
         .unwrap();
         assert!(serde_json::from_value::<OldHello>(ping).is_ok());
@@ -109,7 +119,7 @@ mod tests {
             })
         ));
         assert!(
-            matches!(serde_json::from_str(r#"{"result":"ok"}"#), Ok(Reply::Ok { ipv6 }) if ipv6.is_empty())
+            matches!(serde_json::from_str(r#"{"result":"ok"}"#), Ok(Reply::Ok { ipv6, resume_epoch: None }) if ipv6.is_empty())
         );
     }
 }

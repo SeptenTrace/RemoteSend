@@ -458,9 +458,9 @@ async fn changed_consent_limits_are_rejected_before_writing() {
                 &mut w,
                 dir.path(),
                 PEER,
-                progress(),
+                plain(progress()),
                 Some(&approved),
-                || panic!("rejected batch cannot have receipts"),
+                |_| panic!("rejected batch cannot have receipts"),
             ),
         )
         .await
@@ -468,4 +468,77 @@ async fn changed_consent_limits_are_rejected_before_writing() {
         assert!(result.is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
+}
+
+#[tokio::test]
+async fn gate_prevents_payload_and_retry_rejects_a_different_offer() -> Result<()> {
+    let dir = tempdir()?;
+    let inbox = dir.path().join("inbox");
+    let paths = [dir.path().join("file.bin")];
+    fs::write(&paths[0], b"payload")?;
+    let mut state = SendState::inspect(&paths).await?;
+    for changed in [false, true] {
+        let (client, server) = duplex(2048);
+        if changed {
+            // Even a replacement with the same metadata must match the
+            // original digest once an offer has gone out on an older stream.
+            state.pending = Some(blake3::hash(b"another"));
+        }
+        let sender = async {
+            let (mut r, mut w) = split(client);
+            send_when_ready(
+                &mut r,
+                &mut w,
+                &mut state,
+                plain(progress()),
+                async { Err(crate::DirectRequired.into()) },
+                |_| panic!("no receipt should be accepted"),
+            )
+            .await
+        };
+        let (sent, received) = tokio::join!(sender, receive_from(server, &inbox));
+        let err = sent.unwrap_err();
+        if changed {
+            assert!(err.to_string().contains("source changed"));
+        } else {
+            assert!(err.is::<crate::DirectRequired>());
+        }
+        assert!(received.is_err());
+        assert!(!inbox.join("file.bin").exists());
+        assert_eq!(state.payload_bytes_written, 0);
+        assert!(state.receipts.is_empty());
+        for entry in fs::read_dir(inbox.join(".remotesend-v1"))? {
+            assert_eq!(entry?.metadata()?.len(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_payload_gate_for_a_fully_verified_duplicate() -> Result<()> {
+    let dir = tempdir()?;
+    let inbox = dir.path().join("inbox");
+    let paths = [dir.path().join("file.bin")];
+    fs::write(&paths[0], b"duplicate")?;
+    transfer(&paths, &inbox).await;
+    let mut state = SendState::inspect(&paths).await?;
+    let (client, server) = duplex(2048);
+    let sender = async {
+        let (mut r, mut w) = split(client);
+        send_when_ready(
+            &mut r,
+            &mut w,
+            &mut state,
+            plain(progress()),
+            async { panic!("no payload to gate") },
+            |_| {},
+        )
+        .await
+    };
+    let (sent, received) = tokio::join!(sender, receive_from(server, &inbox));
+    sent?;
+    assert_eq!(state.receipts, received?);
+    assert_eq!(state.receipts[0].resumed, 9);
+    assert_eq!(state.payload_bytes_written, 0);
+    Ok(())
 }

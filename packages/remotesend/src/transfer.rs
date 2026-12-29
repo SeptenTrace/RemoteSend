@@ -26,6 +26,11 @@ use tokio::{
 };
 
 pub type Progress = Arc<dyn Fn(&str, u64, u64) + Send + Sync>;
+/// A missing offset means the file is still being prepared.
+pub(crate) type FileProgress = Arc<dyn Fn(&str, u64, u64, Option<u64>) + Send + Sync>;
+fn plain(progress: Progress) -> FileProgress {
+    Arc::new(move |name, done, total, _| progress(name, done, total))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Receipt {
@@ -183,19 +188,68 @@ impl Summary {
         ensure!(self.bytes <= MAX_BATCH_BYTES, "invalid transfer size");
         storage::validate_name(&self.first)
     }
+}
 
-    pub async fn inspect(paths: &[PathBuf]) -> Result<Self> {
+/// Reopening a source during a reconnect must not silently select a replacement.
+/// Pin identity where the OS exposes it, plus size and modification time. The
+/// full content hash of the outstanding offer is checked on every new stream.
+#[derive(Debug, PartialEq, Eq)]
+struct Source {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    id: (u64, u64),
+}
+
+impl Source {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            id: (meta.dev(), meta.ino()),
+        }
+    }
+}
+
+pub(crate) struct SendState<'a> {
+    paths: &'a [PathBuf],
+    sources: Vec<Source>,
+    pending: Option<blake3::Hash>,
+    pub receipts: Vec<Receipt>,
+    pub payload_bytes_written: u64,
+}
+
+impl<'a> SendState<'a> {
+    pub async fn inspect(paths: &'a [PathBuf]) -> Result<Self> {
         validate_count(paths.len())?;
         let mut bytes = 0;
+        let mut sources = Vec::with_capacity(paths.len());
         for path in paths {
             source_name(path)?;
             let meta = tokio::fs::symlink_metadata(path).await?;
             ensure!(meta.is_file(), "select regular files only");
             account(&mut bytes, meta.len())?;
+            sources.push(Source::from_metadata(&meta));
         }
         Ok(Self {
+            paths,
+            sources,
+            receipts: Vec::with_capacity(paths.len()),
+            pending: None,
+            payload_bytes_written: 0,
+        })
+    }
+
+    pub fn remaining(&self) -> Result<Summary> {
+        let start = self.receipts.len();
+        let paths = &self.paths[start..];
+        validate_count(paths.len())?;
+        Ok(Summary {
             count: paths.len(),
-            bytes,
+            bytes: self.sources[start..].iter().map(|source| source.size).sum(),
             first: source_name(&paths[0])?.into(),
         })
     }
@@ -211,7 +265,17 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    send_when_ready(read, write, paths, progress, std::future::ready(()), || {}).await
+    let mut state = SendState::inspect(paths).await?;
+    send_when_ready(
+        read,
+        write,
+        &mut state,
+        plain(progress),
+        std::future::ready(Ok(())),
+        |_| {},
+    )
+    .await?;
+    Ok(state.receipts)
 }
 
 /// Let address discovery run during hashing and resume negotiation. A fully
@@ -219,33 +283,39 @@ where
 pub(crate) async fn send_when_ready<R, W>(
     read: &mut R,
     write: &mut W,
-    paths: &[PathBuf],
-    progress: Progress,
-    ready: impl Future<Output = ()> + Send,
-    mut confirmed: impl FnMut() + Send,
-) -> Result<Vec<Receipt>>
+    state: &mut SendState<'_>,
+    progress: FileProgress,
+    ready: impl Future<Output = Result<()>> + Send,
+    mut confirmed: impl FnMut(&Receipt) + Send,
+) -> Result<()>
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
     let mut ready = Some(ready);
-    Summary::inspect(paths).await?;
+    let start = state.receipts.len();
+    let paths = &state.paths[start..];
     write_frame(write, Frame::Batch { count: paths.len() }).await?;
     let mut buf = vec![0; BUFFER];
-    let mut receipts = Vec::with_capacity(paths.len());
-    let mut total = 0;
-    for path in paths {
+    for (path, source) in paths.iter().zip(&state.sources[start..]) {
         let name = source_name(path)?;
         let mut file = storage::open_source(path).await?;
-        let size = file.metadata().await?.len();
-        account(&mut total, size)?;
-        progress(name, 0, size);
+        ensure!(
+            &Source::from_metadata(&file.metadata().await?) == source,
+            "source file changed"
+        );
+        let size = source.size;
+        progress(name, 0, size, None);
         let hashes = prepare(
             write,
             checkpoints::SourceHashes::scan(&mut file, size, &mut buf),
         )
         .await?;
         let digest = hashes.digest;
+        ensure!(
+            *state.pending.get_or_insert(digest) == digest,
+            "source changed before reconnect"
+        );
         write_frame(
             write,
             Frame::Offer(Offer {
@@ -260,26 +330,35 @@ where
         };
         let prefix = blake3::Hash::from_hex(&prefix)?;
         let offset = prepare(write, hashes.resume(&mut file, offset, prefix, &mut buf)).await?;
-        if offset < size
-            && let Some(wait) = ready.take()
-        {
-            wait.await;
-        }
         write_frame(write, Frame::Start { offset }).await?;
         let mut done = offset;
-        progress(name, done, size);
+        progress(name, done, size, Some(offset));
         let mut reported = Instant::now();
         while done < size {
             let n = (size - done).min(BUFFER as u64) as usize;
             file.read_exact(&mut buf[..n])
                 .await
                 .context("source file changed")?;
-            timeout(IDLE, write.write_all(&buf[..n]))
-                .await
-                .context("upload timed out")??;
+            // Check the route after reading the first chunk. Control frames and
+            // a slow disk must not consume the caller's direct-start check.
+            if let Some(wait) = ready.take() {
+                wait.await?;
+            }
+            timeout(IDLE, async {
+                let mut bytes = &buf[..n];
+                while !bytes.is_empty() {
+                    let written = write.write(bytes).await?;
+                    ensure!(written > 0, "upload stream closed");
+                    state.payload_bytes_written += written as u64;
+                    bytes = &bytes[written..];
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("upload timed out")??;
             done += n as u64;
             if done == size || reported.elapsed() >= Duration::from_millis(100) {
-                progress(name, done, size);
+                progress(name, done, size, Some(offset));
                 reported = Instant::now();
             }
         }
@@ -296,10 +375,11 @@ where
                 && receipt.blake3 == digest.to_hex().as_str(),
             "incorrect file receipt"
         );
-        confirmed();
-        receipts.push(receipt);
+        confirmed(&receipt);
+        state.receipts.push(receipt);
+        state.pending = None;
     }
-    Ok(receipts)
+    Ok(())
 }
 
 pub async fn receive<R, W>(
@@ -313,7 +393,7 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    receive_checked(read, write, inbox, peer, progress, None, || {}).await
+    receive_checked(read, write, inbox, peer, plain(progress), None, |_| {}).await
 }
 
 pub(crate) async fn receive_checked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -321,9 +401,9 @@ pub(crate) async fn receive_checked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>
     write: &mut W,
     inbox: &Path,
     peer: &str,
-    progress: Progress,
+    progress: FileProgress,
     approved: Option<&Summary>,
-    confirmed: impl FnMut() + Send,
+    confirmed: impl FnMut(&Receipt) + Send,
 ) -> Result<Vec<Receipt>> {
     let result = receive_batch(read, write, inbox, peer, progress, approved, confirmed).await;
     if result.is_err() {
@@ -338,9 +418,9 @@ async fn receive_batch<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     write: &mut W,
     inbox: &Path,
     peer: &str,
-    progress: Progress,
+    progress: FileProgress,
     approved: Option<&Summary>,
-    mut confirmed: impl FnMut() + Send,
+    mut confirmed: impl FnMut(&Receipt) + Send,
 ) -> Result<Vec<Receipt>> {
     let Frame::Batch { count } = read_frame(read).await? else {
         bail!("missing batch header");
@@ -374,7 +454,7 @@ async fn receive_batch<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 "size changed after consent"
             );
         }
-        progress(&offer.name, 0, offer.size);
+        progress(&offer.name, 0, offer.size, None);
         let mut target =
             prepare(write, storage::Target::open(inbox, peer, &offer, &mut buf)).await?;
         let available = target.offset;
@@ -397,7 +477,7 @@ async fn receive_batch<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             target.restart().await?;
         }
         let mut done = offset;
-        progress(&offer.name, done, offer.size);
+        progress(&offer.name, done, offer.size, Some(offset));
         let mut reported = Instant::now();
         while done < offer.size {
             let n = (offer.size - done).min(BUFFER as u64) as usize;
@@ -407,7 +487,7 @@ async fn receive_batch<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             target.append(&buf[..n]).await?;
             done += n as u64;
             if reported.elapsed() >= Duration::from_millis(100) {
-                progress(&offer.name, done, offer.size);
+                progress(&offer.name, done, offer.size, Some(offset));
                 reported = Instant::now();
             }
         }
@@ -422,9 +502,9 @@ async fn receive_batch<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             blake3: offer.blake3,
             resumed: offset,
         };
+        progress(&receipt.name, offer.size, offer.size, Some(offset));
+        confirmed(&receipt);
         write_frame(write, Frame::Stored(receipt.clone())).await?;
-        progress(&receipt.name, offer.size, offer.size);
-        confirmed();
         receipts.push(receipt);
     }
     Ok(receipts)
