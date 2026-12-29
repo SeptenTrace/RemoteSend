@@ -32,7 +32,7 @@ assert args[:7] == ["--json", "--home", str(p/"profile"), "--inbox", str(p/"prof
 args = args[7:]
 with (p/"calls").open("a") as log:
     print(json.dumps(args), file=log)
-if (p/"fail").exists():
+if (p/"fail").exists() or (len(args) > 2 and args[2] != "1"*64):
     print(json.dumps(dict(ok=False, error="PRIVATE")))
     sys.exit(1)
 probe = delivery = {"route": "direct"}
@@ -41,13 +41,20 @@ if (p/"reports").exists():
 if args == ["devices"]:
     peers = [dict(id=i*64, name="Phone", online=True, auto_accept=True, **probe) for i in "12"]
     print(json.dumps(dict(ok=True, peers=peers, inbox="PRIVATE", pending=["PRIVATE"])))
+elif args[0] == "probe":
+    assert args[:5] == ["probe", "--to", "1"*64, "--wait", "6"]
+    assert args[5:] in ([], ["--ipv6-only"])
+    reply = dict(ok=True, peer=args[2], elapsed_ms=12, files=["PRIVATE"], secret="PRIVATE")
+    print(json.dumps({**reply, **probe}))
 else:
-    assert args[:4] == ["send", "--to", "1"*64, "--"]
-    paths = [Path(s) for s in args[4:]]
+    assert args[:3] == ["send", "--to", "1"*64]
+    assert args[3:args.index("--")] in ([], ["--ipv6-only"])
+    paths = [Path(s) for s in args[args.index("--")+1:]]
     assert all(f.is_relative_to(p/"profile") and f.read_bytes() == b"sample" for f in paths)
     files = [dict(name=f.name, size=6, resumed=0, blake3="a"*64) for f in paths]
-    print(json.dumps(dict(ok=True, peer=args[2], files=files, bytes_sent=6*len(files),
-                          bytes_per_second=123, extra="PRIVATE", **delivery)))
+    reply = dict(ok=True, peer=args[2], files=files, bytes_sent=6*len(files),
+                 bytes_per_second=123, extra="PRIVATE")
+    print(json.dumps({**reply, **delivery}))
 """
 
 
@@ -105,9 +112,18 @@ class Adapter(unittest.IsolatedAsyncioTestCase):
     async def test_stdio_tools_and_receipts(self):
         async with self.session(self.cli, self.home, PHONE) as session:
             tools = {t.name: t for t in (await session.list_tools()).tools}
-            self.assertEqual(set(tools), {"remotesend_devices", "remotesend_send"})
+            self.assertEqual(set(tools), {"remotesend_devices", "remotesend_probe", "remotesend_send"})
             self.assertTrue(tools["remotesend_devices"].annotations.read_only_hint)
+            self.assertTrue(tools["remotesend_probe"].annotations.read_only_hint)
             self.assertFalse(tools["remotesend_send"].annotations.read_only_hint)
+            for tool, required in (
+                ("remotesend_probe", {"device_id"}),
+                ("remotesend_send", {"device_id", "files"}),
+            ):
+                schema = tools[tool].input_schema
+                self.assertEqual(set(schema["required"]), required)
+                self.assertEqual(set(schema["properties"]), required | {"ipv6_only"})
+                self.assertIs(schema["properties"]["ipv6_only"]["default"], False)
             data = (await session.call_tool("remotesend_devices")).structured_content
             self.assertEqual(
                 data, {"devices": [{"id": PHONE, "name": "Phone", "online": True, "route": "direct"}]}
@@ -120,7 +136,8 @@ class Adapter(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(result.is_error, result)
             self.assertEqual(result.structured_content["bytes_sent"], 12)
-            self.assertNotIn("path", result.structured_content)
+            for field in ("path", "initial_path", "payload_path"):
+                self.assertNotIn(field, result.structured_content)
             self.assertNotIn("PRIVATE", str(result))
             self.assertEqual(self.source.stat().st_nlink, 1)
             self.assertFalse(list(self.home.glob(".mcp-*")))
@@ -130,6 +147,65 @@ class Adapter(unittest.IsolatedAsyncioTestCase):
             error = await session.call_tool("remotesend_devices")
             self.assertTrue(error.is_error)
             self.assertNotIn("PRIVATE", str(error))
+
+    async def test_probe_and_strict_send_use_only_the_selected_peer(self):
+        probe = {"route": "direct", "path": "ipv6", "initial_path": "relay"}
+        strict = {**probe, "initial_path": "ipv6"}
+        delivery = {**strict, "payload_path": "ipv6"}
+        reports = self.root / "reports"
+        async with self.session(self.cli, self.home, PHONE) as session:
+            reports.write_text(json.dumps([probe, delivery]))
+            # The SDK ignores undeclared arguments. The fake checks that the
+            # profile, relay and wait policy remain fixed in the actual argv.
+            args = {"device_id": PHONE, "home": "/override", "relay": "auto", "wait": 99}
+            result = await session.call_tool("remotesend_probe", args)
+            self.assertEqual(result.structured_content, {"peer": PHONE, "elapsed_ms": 12, **probe})
+            self.assertNotIn("PRIVATE", str(result))
+            reports.write_text(json.dumps([strict, delivery]))
+            args["ipv6_only"] = True
+            result = await session.call_tool("remotesend_probe", args)
+            self.assertEqual(result.structured_content, {"peer": PHONE, "elapsed_ms": 12, **strict})
+            self.assertEqual(list(self.home.iterdir()), [self.home / "identity.key"])
+            result = await session.call_tool("remotesend_send", {**args, "files": ["--help"]})
+            self.assertFalse(result.is_error, result)
+            self.assertEqual({k: result.structured_content[k] for k in delivery}, delivery)
+        default, strict_probe, strict_send = map(json.loads, (self.root / "calls").read_text().splitlines())
+        self.assertEqual(default, ["probe", "--to", PHONE, "--wait", "6"])
+        self.assertEqual(strict_probe, [*default, "--ipv6-only"])
+        self.assertEqual(strict_send[:-1], ["send", "--to", PHONE, "--ipv6-only", "--"])
+
+    async def test_invalid_probe_and_path_metadata_are_never_echoed(self):
+        reports = self.root / "reports"
+        secret = "https://user:PRIVATE@[2001:db8::1]/"
+        async with self.session(self.cli, self.home, PHONE) as session:
+            for invalid in (
+                {"peer": OTHER},
+                {"peer": secret},
+                *({"elapsed_ms": t} for t in (-1, True, secret)),
+            ):
+                reports.write_text(json.dumps([invalid, {}]))
+                result = await session.call_tool("remotesend_probe", {"device_id": PHONE})
+                self.assertTrue(result.is_error)
+                self.assertNotIn(OTHER, str(result))
+                self.assertNotIn("PRIVATE", str(result))
+            invalid = {"route": "direct", "path": secret, "initial_path": [secret], "payload_path": secret}
+            reports.write_text(json.dumps([invalid, invalid]))
+            probe = await session.call_tool("remotesend_probe", {"device_id": PHONE})
+            sent = await session.call_tool("remotesend_send", {"device_id": PHONE, "files": ["--help"]})
+            for result in (probe, sent):
+                self.assertFalse(result.is_error, result)
+                self.assertNotIn("PRIVATE", str(result))
+                self.assertFalse({"path", "initial_path", "payload_path"} & result.structured_content.keys())
+
+    async def test_delivery_reports_each_path_and_explicit_zero_byte_retry(self):
+        final = {"route": "direct", "path": "ipv4", "initial_path": "relay"}
+        async with self.session(self.cli, self.home, PHONE) as session:
+            for payload, size in (("ipv6", 6), (None, 0)):
+                delivery = {**final, "payload_path": payload, "bytes_sent": size}
+                (self.root / "reports").write_text(json.dumps([{}, delivery]))
+                result = await session.call_tool("remotesend_send", {"device_id": PHONE, "files": ["--help"]})
+                self.assertFalse(result.is_error, result)
+                self.assertEqual({key: result.structured_content[key] for key in delivery}, delivery)
 
     async def test_stdio_reports_only_safe_path_labels_for_each_operation(self):
         ipv6 = {"route": "direct", "path": "ipv6"}
@@ -181,6 +257,16 @@ class Adapter(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ToolError):
                 await app.call_tool("remotesend_send", {"device_id": target, "files": ["--help"]})
         self.assertEqual((self.root / "calls").read_text().splitlines(), ['["devices"]'])
+        for tool, params in (("remotesend_probe", {}), ("remotesend_send", {"files": ["--help"]})):
+            for target in [OTHER, "--help", PHONE[:8], "Phone", UNPAIRED]:
+                with self.assertRaises(ToolError):
+                    await app.call_tool(tool, {"device_id": target, "ipv6_only": True, **params})
+        calls = list(map(json.loads, (self.root / "calls").read_text().splitlines()))
+        self.assertEqual([c[0] for c in calls], ["devices", "probe", "send"])
+        for command in calls[1:]:
+            self.assertEqual(command[1:3], ["--to", UNPAIRED])
+            self.assertIn("--ipv6-only", command)
+        self.assertFalse(list(self.home.glob(".mcp-*")))
 
     async def test_invalid_batch_does_not_send_or_leave_staging_files(self):
         app = self.start()
@@ -316,6 +402,34 @@ os.execv(sys.argv[2], sys.argv[2:])
             self.assertEqual(result.structured_content["bytes_sent"], len(payload) + 6)
             self.assertEqual((inbox / files[1]).read_bytes(), payload)
             self.assertEqual((inbox / files[0]).read_bytes(), b"sample")
+
+    @unittest.skipUnless(
+        os.environ.get("REMOTESEND_TEST_CLI") and os.environ.get("REMOTESEND_TEST_IPV6") == "1",
+        "set REMOTESEND_TEST_CLI and REMOTESEND_TEST_IPV6=1 on a host with IPv6",
+    )
+    async def test_real_cli_ipv6_probe_send_and_retry(self):
+        cli = Path(os.environ["REMOTESEND_TEST_CLI"]).resolve(strict=True)
+        sender, inbox = self.root / "sender", self.root / "phone" / "inbox"
+        async with (
+            self.receiver(cli, sender, inbox) as (_, device),
+            self.session(cli, sender, device) as session,
+        ):
+            args = {"device_id": device, "ipv6_only": True}
+            probe = await session.call_tool("remotesend_probe", args)
+            self.assertFalse(probe.is_error, probe)
+            data = probe.structured_content
+            self.assertEqual(data["peer"], device)
+            self.assertEqual((data["initial_path"], data["path"]), ("ipv6", "ipv6"))
+            self.assertGreaterEqual(data["elapsed_ms"], 0)
+            self.assertEqual(list(inbox.iterdir()), [])
+            for size, path in ((6, "ipv6"), (0, None)):
+                result = await session.call_tool("remotesend_send", {**args, "files": ["--help"]})
+                self.assertFalse(result.is_error, result)
+                receipt = result.structured_content
+                self.assertEqual(receipt["peer"], device)
+                self.assertEqual((receipt["initial_path"], receipt["path"]), ("ipv6", "ipv6"))
+                self.assertEqual((receipt["bytes_sent"], receipt["payload_path"]), (size, path))
+                self.assertEqual((inbox / "--help").read_bytes(), b"sample")
 
     @unittest.skipUnless(os.environ.get("REMOTESEND_TEST_CLI"), "set REMOTESEND_TEST_CLI for real QUIC")
     async def test_interrupted_cli_batch_resumes_over_stdio(self):

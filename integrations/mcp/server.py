@@ -1,4 +1,4 @@
-"""A two-tool, send-only stdio adapter for the RemoteSend CLI on macOS and Linux."""
+"""An outbound-only stdio adapter for the RemoteSend CLI on macOS and Linux."""
 
 import argparse
 import errno
@@ -19,6 +19,7 @@ from mcp.types import ToolAnnotations
 
 DEVICE = re.compile(r"[0-9a-f]{64}")
 PATHS = {"direct": ("ipv6", "ipv4", "unknown"), "relay": ("relay", "unknown"), "unknown": ("unknown",)}
+PATH_LABELS = ("ipv6", "ipv4", "relay", "unknown")
 PRIVATE = {"identity.key", "devices.json", "running.lock", "id_rsa", "id_dsa", "id_ed25519", "id_ecdsa"}
 
 
@@ -37,6 +38,14 @@ def route_fields(report: dict) -> dict[str, str]:
     if path in PATHS[route]:
         result["path"] = path
     return result
+
+
+def connection_fields(report: dict) -> dict[str, str]:
+    """A connection can switch paths between opening and the final snapshot."""
+    fields = route_fields(report)
+    if report.get("initial_path") in PATH_LABELS:
+        fields["initial_path"] = report["initial_path"]
+    return fields
 
 
 def stage(root_fd: int, relative: str, destination: Path) -> Path:
@@ -118,7 +127,7 @@ def make_server(cli: Path, home: Path, outbox: Path, allowed: set[str], relay: s
 
     async def invoke(*args: str) -> dict:
         try:
-            with anyio.fail_after(90 if args[0] == "devices" else 12 * 3600):
+            with anyio.fail_after(12 * 3600 if args[0] == "send" else 90):
                 proc = await anyio.run_process(
                     [*base, *args],
                     stdin=subprocess.DEVNULL,
@@ -151,20 +160,38 @@ def make_server(cli: Path, home: Path, outbox: Path, allowed: set[str], relay: s
         async with lock:
             return {"devices": await devices()}
 
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
+    async def remotesend_probe(device_id: str, ipv6_only: bool = False) -> dict[str, object]:
+        """Check one approved full device ID without sending files. ipv6_only disables relay and IPv4."""
+        require(device_id in allowed, "Device ID is not allowed.")
+        flags = ["--ipv6-only"] if ipv6_only else []
+        async with lock:
+            result = await invoke("probe", "--to", device_id, "--wait", "6", *flags)
+        elapsed = result.get("elapsed_ms")
+        require(
+            result.get("peer") == device_id and type(elapsed) is int and elapsed >= 0,
+            "Invalid probe response.",
+        )
+        return {"peer": device_id, "elapsed_ms": elapsed, **connection_fields(result)}
+
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True))
-    async def remotesend_send(device_id: str, files: list[str]) -> dict[str, object]:
-        """Deliver 1–128 regular files by relative outbox path to an approved full device ID."""
+    async def remotesend_send(device_id: str, files: list[str], ipv6_only: bool = False) -> dict[str, object]:
+        """Send 1–128 relative outbox files to an approved full ID. ipv6_only disables relay and IPv4."""
         require(device_id in allowed, "Device ID is not allowed.")
         require(1 <= len(files) <= 128 and len(set(files)) == len(files), "Provide 1–128 distinct paths.")
+        flags = ["--ipv6-only"] if ipv6_only else []
         async with lock:
-            require(any(p["id"] == device_id for p in await devices()), "Device ID is not paired.")
+            # Strict mode must never run general discovery. The CLI resolves
+            # this exact ID against its paired peers before opening a transfer.
+            if not ipv6_only:
+                require(any(p["id"] == device_id for p in await devices()), "Device ID is not paired.")
             try:
                 with tempfile.TemporaryDirectory(prefix=".mcp-", dir=home) as staging:
                     paths = [
                         await anyio.to_thread.run_sync(stage, root_fd, path, Path(staging) / str(i))
                         for i, path in enumerate(files)
                     ]
-                    result = await invoke("send", "--to", device_id, "--", *map(str, paths))
+                    result = await invoke("send", "--to", device_id, *flags, "--", *map(str, paths))
             except OSError:
                 raise ToolError(
                     "Cannot stage files. Check outbox paths, permissions and free space."
@@ -172,13 +199,19 @@ def make_server(cli: Path, home: Path, outbox: Path, allowed: set[str], relay: s
             require(
                 result.get("peer") == device_id and len(result["files"]) == len(files), "Invalid receipt."
             )
-            return {
+            receipt = {
                 **{key: result[key] for key in ("peer", "bytes_sent", "bytes_per_second")},
-                **route_fields(result),
+                **connection_fields(result),
                 "files": [
                     {k: row[k] for k in ("name", "size", "resumed", "blake3")} for row in result["files"]
                 ],
             }
+            # Missing on older CLIs. An explicit null means no payload was needed.
+            if "payload_path" in result:
+                payload = result["payload_path"]
+                if payload in PATH_LABELS or (payload is None and receipt["bytes_sent"] == 0):
+                    receipt["payload_path"] = payload
+            return receipt
 
     return server
 
