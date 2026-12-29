@@ -1,0 +1,33 @@
+name: RemoteSend Internet smoke test
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  synthetic:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify the last successful main CLI artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run=$(gh run list --workflow remote-cli.yml --branch main --event workflow_dispatch --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          [[ "$run" =~ ^[0-9]+$ ]]
+          echo "Using Linux CLI from run $run"
+          gh run download "$run" --name remotesend-ubuntu-latest --dir "$RUNNER_TEMP/cli"
+          cd "$RUNNER_TEMP/cli"
+          sha256sum --check remotesend-linux-x64.tar.gz.sha256
+          tar xzf remotesend-linux-x64.tar.gz remotesend
+      - name: Pair and deliver synthetic bytes only
+        env:
+          REMOTESEND_TEST_INVITATION: ${{ secrets.REMOTESEND_TEST_INVITATION }}
+        run: python3 support/tests/remotesend_wan.py "$RUNNER_TEMP/cli/remotesend"
