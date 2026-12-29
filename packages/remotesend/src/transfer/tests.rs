@@ -410,3 +410,42 @@ async fn resumes_above_four_gib() {
         assert_eq!(hasher.finalize().to_hex().as_str(), receipts[0].blake3);
     }
 }
+
+#[tokio::test]
+async fn changed_consent_limits_are_rejected_before_writing() {
+    let dir = tempdir().unwrap();
+    let approved = Summary {
+        count: 1,
+        first: "photo.png".into(),
+        bytes: 3,
+    };
+    for (count, name, body) in [
+        (2, "photo.png", "abc"),
+        (1, "other.png", "abc"),
+        (1, "photo.png", "longer"),
+    ] {
+        let (mut client, server) = duplex(8192);
+        write_frame(&mut client, Frame::Batch { count })
+            .await
+            .unwrap();
+        write_frame(&mut client, Frame::Offer(offer(name, body.as_bytes())))
+            .await
+            .unwrap();
+        let (mut r, mut w) = split(server);
+        let result = timeout(
+            Duration::from_secs(2),
+            receive_checked(
+                &mut r,
+                &mut w,
+                dir.path(),
+                PEER,
+                progress(),
+                Some(&approved),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}

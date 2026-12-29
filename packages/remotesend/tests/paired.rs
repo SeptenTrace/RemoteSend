@@ -97,6 +97,10 @@ async fn manual_consent_is_one_batch_only_and_revocable() -> Result<()> {
     };
     let first = send();
     let id = pending(&b).await?;
+    let prompt = b.status()["pending"][0].clone();
+    assert_eq!(prompt["count"], 1);
+    assert_eq!(prompt["bytes"], 8);
+    assert_eq!(prompt["first"], "hello.bin");
     assert!(!b.config.inbox.join("hello.bin").exists());
     b.decide(&id, false)?;
     assert!(first.await?.is_err());

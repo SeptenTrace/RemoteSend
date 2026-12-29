@@ -24,6 +24,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
+use transfer::Summary;
 use wire::{ALPN, Hello, Reply, Ticket};
 
 const INVITE: Duration = Duration::from_secs(300);
@@ -47,10 +48,15 @@ struct Invite {
     expires: Instant,
     auto: bool,
 }
+struct Request {
+    peer: EndpointId,
+    summary: Summary,
+    decision: oneshot::Sender<bool>,
+}
 struct Access {
     db: Store,
     invite: Option<Invite>,
-    pending: HashMap<String, (EndpointId, oneshot::Sender<bool>)>,
+    pending: HashMap<String, Request>,
     seen: HashMap<EndpointId, (Instant, &'static str)>,
 }
 pub struct Node {
@@ -339,7 +345,7 @@ impl Node {
         let pending = a
             .pending
             .iter()
-            .map(|(id, (peer, _))| json!({"id":id,"peer":peer.to_string()}))
+            .map(|(id, req)| json!({"id":id,"peer":req.peer.to_string(),"count":req.summary.count,"bytes":req.summary.bytes,"first":req.summary.first}))
             .collect::<Vec<_>>();
         let activity = self.activity.lock().unwrap();
         json!({"running":!self.stop.is_cancelled(),"id":self.id().to_string(),"name":self.config.name,
@@ -359,7 +365,7 @@ impl Node {
         })?;
         if auto.is_none() {
             a.seen.remove(&id);
-            a.pending.retain(|_, (p, _)| *p != id);
+            a.pending.retain(|_, req| req.peer != id);
             self.activity.lock().unwrap().cancel(id);
         }
         Ok(())
@@ -372,24 +378,26 @@ impl Node {
     pub fn cancel(&self, peer: &str) -> Result<()> {
         let mut a = self.access.lock().unwrap();
         let id = a.db.resolve(peer)?.addr.id;
-        a.pending.retain(|_, (p, _)| *p != id);
+        a.pending.retain(|_, req| req.peer != id);
         self.activity.lock().unwrap().cancel(id);
         Ok(())
     }
 
     pub fn decide(&self, id: &str, accept: bool) -> Result<()> {
-        let (_, tx) = self
+        let request = self
             .access
             .lock()
             .unwrap()
             .pending
             .remove(id)
             .context("request expired")?;
-        tx.send(accept)
+        request
+            .decision
+            .send(accept)
             .map_err(|_| anyhow::anyhow!("request expired"))
     }
 
-    async fn approved(&self, id: EndpointId, conn: &Connection) -> bool {
+    async fn approved(&self, id: EndpointId, conn: &Connection, summary: &Summary) -> bool {
         let request = format!("{:032x}", rand::random::<u128>());
         let (tx, rx) = oneshot::channel();
         {
@@ -400,10 +408,17 @@ impl Node {
             if peer.auto_accept {
                 return true;
             }
-            if a.pending.len() >= 8 || a.pending.values().any(|(p, _)| *p == id) {
+            if a.pending.len() >= 8 || a.pending.values().any(|req| req.peer == id) {
                 return false;
             }
-            a.pending.insert(request.clone(), (id, tx));
+            a.pending.insert(
+                request.clone(),
+                Request {
+                    peer: id,
+                    decision: tx,
+                    summary: summary.clone(),
+                },
+            );
         }
         let allow = tokio::select! {
             result=timeout(DECIDE,rx)=>matches!(result,Ok(Ok(true))),
@@ -425,12 +440,19 @@ impl Node {
     async fn open_upload(
         &self,
         addr: EndpointAddr,
+        summary: Summary,
     ) -> Result<(Connection, SendStream, RecvStream)> {
         let mut backoff = 1;
         let start = Instant::now();
         loop {
             let (conn, mut tx, rx, reply) = self
-                .request(addr.clone(), Hello::Send, DECIDE + CONTROL)
+                .request(
+                    addr.clone(),
+                    Hello::Send {
+                        summary: summary.clone(),
+                    },
+                    DECIDE + CONTROL,
+                )
                 .await?;
             match reply {
                 Reply::Ok => return Ok((conn, tx, rx)),
@@ -448,11 +470,12 @@ impl Node {
 
     pub async fn send(&self, peer: &str, paths: &[PathBuf]) -> Result<Value> {
         let addr = self.access.lock().unwrap().db.resolve(peer)?.addr;
+        let summary = Summary::inspect(paths).await?;
         let job = self.job(addr.id, "send")?;
         let result = tokio::select! {
             biased;
             _=job.stop.cancelled()=>Err(anyhow::anyhow!("transfer cancelled")),
-            result=self.open_upload(addr)=>result,
+            result=self.open_upload(addr,summary)=>result,
         };
         let (conn, mut tx, mut rx) = match result {
             Ok(streams) => streams,
@@ -503,13 +526,14 @@ impl Node {
                     Reply::Denied
                 }
             }
-            Hello::Send => {
+            Hello::Send { summary } => {
+                summary.validate()?;
                 if self.activity.lock().unwrap().receiving(id) {
                     Reply::Busy
-                } else if !self.approved(id, &conn).await {
+                } else if !self.approved(id, &conn, &summary).await {
                     Reply::Denied
                 } else if let Ok(slot) = self.job(id, "receive") {
-                    job = Some(slot);
+                    job = Some((slot, summary));
                     Reply::Ok
                 } else {
                     Reply::Denied
@@ -520,12 +544,12 @@ impl Node {
             self.mark(&conn);
         }
         timeout(CONTROL, wire::write(&mut tx, &reply)).await??;
-        if let Some(job) = job {
+        if let Some((job, summary)) = job {
             let peer = id.to_string();
             let outcome = tokio::select! {
                 biased;
                 _=job.stop.cancelled()=>Err(anyhow::anyhow!("transfer cancelled")),
-                result=transfer::receive(&mut rx,&mut tx,&self.config.inbox,&peer,job.progress(&conn))=>result,
+                result=transfer::receive_checked(&mut rx,&mut tx,&self.config.inbox,&peer,job.progress(&conn),Some(&summary))=>result,
             };
             job.finish(&outcome, Some(&conn));
             self.mark(&conn);

@@ -161,6 +161,39 @@ fn source_name(path: &Path) -> Result<&str> {
     Ok(name)
 }
 
+/// The receiver approves these limits before the first file is offered.
+/// Never trust the declared summary without binding it to the data stream.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Summary {
+    pub count: usize,
+    pub bytes: u64,
+    pub first: String,
+}
+
+impl Summary {
+    pub fn validate(&self) -> Result<()> {
+        validate_count(self.count)?;
+        ensure!(self.bytes <= MAX_BATCH_BYTES, "invalid transfer size");
+        storage::validate_name(&self.first)
+    }
+
+    pub async fn inspect(paths: &[PathBuf]) -> Result<Self> {
+        validate_count(paths.len())?;
+        let mut bytes = 0;
+        for path in paths {
+            source_name(path)?;
+            let meta = tokio::fs::symlink_metadata(path).await?;
+            ensure!(meta.is_file(), "select regular files only");
+            account(&mut bytes, meta.len())?;
+        }
+        Ok(Self {
+            count: paths.len(),
+            bytes,
+            first: source_name(&paths[0])?.into(),
+        })
+    }
+}
+
 pub async fn send<R, W>(
     read: &mut R,
     write: &mut W,
@@ -171,20 +204,11 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    validate_count(paths.len())?;
-    // Reject invalid batches before publishing any of their contents. Recheck
-    // file type and size on the opened handle to cover changes after selection.
-    let mut total = 0;
-    for path in paths {
-        source_name(path)?;
-        let meta = tokio::fs::symlink_metadata(path).await?;
-        ensure!(meta.is_file(), "select regular files only");
-        account(&mut total, meta.len())?;
-    }
+    Summary::inspect(paths).await?;
     write_frame(write, Frame::Batch { count: paths.len() }).await?;
     let mut buf = vec![0; BUFFER];
     let mut receipts = Vec::with_capacity(paths.len());
-    total = 0;
+    let mut total = 0;
     for path in paths {
         let name = source_name(path)?;
         let mut file = storage::open_source(path).await?;
@@ -266,7 +290,18 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    let result = receive_batch(read, write, inbox, peer, progress).await;
+    receive_checked(read, write, inbox, peer, progress, None).await
+}
+
+pub(crate) async fn receive_checked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    read: &mut R,
+    write: &mut W,
+    inbox: &Path,
+    peer: &str,
+    progress: Progress,
+    approved: Option<&Summary>,
+) -> Result<Vec<Receipt>> {
+    let result = receive_batch(read, write, inbox, peer, progress, approved).await;
     if result.is_err() {
         // Never return local paths, private state or detailed filesystem errors.
         let _ = timeout(Duration::from_secs(2), write_frame(write, Frame::Rejected)).await;
@@ -280,16 +315,20 @@ async fn receive_batch<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     inbox: &Path,
     peer: &str,
     progress: Progress,
+    approved: Option<&Summary>,
 ) -> Result<Vec<Receipt>> {
     let Frame::Batch { count } = read_frame(read).await? else {
         bail!("missing batch header");
     };
     validate_count(count)?;
+    if let Some(summary) = approved {
+        ensure!(summary.count == count, "file count changed after consent");
+    }
     ensure!(!peer.is_empty(), "missing authenticated peer");
     let mut receipts = Vec::with_capacity(count);
     let mut total = 0;
     let mut buf = vec![0u8; BUFFER];
-    for _ in 0..count {
+    for index in 0..count {
         let Frame::Offer(offer) = read_frame(read).await? else {
             bail!("expected file offer");
         };
@@ -300,6 +339,16 @@ async fn receive_batch<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             "noncanonical digest"
         );
         account(&mut total, offer.size)?;
+        if let Some(summary) = approved {
+            ensure!(
+                index != 0 || summary.first == offer.name,
+                "first file changed after consent"
+            );
+            ensure!(
+                total <= summary.bytes && (index + 1 != count || total == summary.bytes),
+                "size changed after consent"
+            );
+        }
         progress(&offer.name, 0, offer.size);
         let mut target =
             prepare(write, storage::Target::open(inbox, peer, &offer, &mut buf)).await?;

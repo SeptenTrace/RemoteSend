@@ -38,7 +38,9 @@ pub enum Hello {
         addr: EndpointAddr,
     },
     Ping,
-    Send,
+    Send {
+        summary: crate::transfer::Summary,
+    },
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
