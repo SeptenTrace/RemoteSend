@@ -49,3 +49,17 @@ python3 support/tests/remotesend_android.py --serial "$SERIAL" --device "$PHONE_
 ```
 
 Only the sender process is interrupted. A retry must report a verified prefix at or above the requested boundary. The test checks the receipt, compares independently computed SHA-256 values and samples the device's sleep state. The unique sample remains in the receiving app's inbox. Use this only on a test device. It does not test cellular connectivity or a full Android Doze cycle.
+
+## Test a simulator build on macOS
+
+Install an iOS runtime in Xcode and use `xcrun simctl list runtimes` to choose its identifier. The example uses iOS 26.5 and an iPhone 17 Pro. Change `--device-type` if the installed runtime requires a different device. The Objective-C build hook runs with a filtered environment. If Xcode lives outside the system default, ensure `xcrun --show-sdk-path --sdk iphoneos` and its `iphonesimulator` equivalent also work without an inherited `DEVELOPER_DIR`. A wrapper on a build-only PATH can select that Xcode for the hook.
+
+```sh
+rustup target add aarch64-apple-ios-sim x86_64-apple-ios
+cargo build --locked --release -p remotesend
+(cd app && flutter build ios --simulator --debug)
+python3 support/tests/remotesend_ios.py --binary "$PWD/target/release/remotesend" \
+  --runtime com.apple.CoreSimulator.SimRuntime.iOS-26-5
+```
+
+The [simulator check](../../support/tests/remotesend_ios.py) creates a temporary simulator, installs the app, and seeds an isolated profile paired with a local CLI sender. It uses a separate LAN port so the desktop app can stay open. It verifies startup, online probes, a direct two-file batch, independent SHA-256, restart and duplicate suppression. It removes only the simulator it created. This exercises the Flutter app and native receiver with a pre-existing grant. Pairing UI, share extensions and physical-device suspension require separate tests.

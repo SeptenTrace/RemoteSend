@@ -129,7 +129,7 @@ VECTORS = {
 }
 
 
-async def deliver(sender, receiver, listener, paths, *, retry=False):
+async def verify_delivery(sender, receiver, paths, *, retry=False):
     target = "手机" if retry or receiver.route == "relay" else receiver.id
     result = await sender.run("send", "--to", target, "--", *paths)
     check(result["peer"] == receiver.id and result["route"] == receiver.route, "Wrong delivery route")
@@ -154,6 +154,10 @@ async def deliver(sender, receiver, listener, paths, *, retry=False):
         type(result["bytes_per_second"]) is int and result["bytes_per_second"] >= 0,
         "Missing transfer rate",
     )
+
+
+async def deliver(sender, receiver, listener, paths, *, retry=False):
+    await verify_delivery(sender, receiver, paths, retry=retry)
     while True:
         rows = await receive_event(listener, receiver)
         check(all(row["state"] != "failed" for row in rows), "Receiver reported failure")
