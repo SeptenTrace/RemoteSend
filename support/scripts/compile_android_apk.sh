@@ -10,7 +10,7 @@ source "$(dirname "$0")/package_helpers.sh"
 SDK=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
 [[ -n "$SDK" ]] || fail 'Set ANDROID_HOME or ANDROID_SDK_ROOT'
 TOOLS="$SDK/build-tools/${REMOTESEND_BUILD_TOOLS:-36.0.0}"
-[[ -x "$TOOLS/apksigner" && -x "$TOOLS/aapt" ]] || fail "Missing Android build tools in $TOOLS"
+[[ -x "$TOOLS/apksigner" && -x "$TOOLS/aapt" && -x "$TOOLS/zipalign" ]] || fail "Missing Android build tools in $TOOLS"
 APK=${1:-"$ROOT/app/build/app/outputs/flutter-apk/app-release.apk"}
 if [[ $# -eq 0 ]]; then
   [[ -s "$ROOT/app/android/key.properties" ]] || fail 'Configure app/android/key.properties for release signing'
@@ -21,6 +21,7 @@ fi
 # Verify the very copy that will ship, even when another build starts in parallel.
 cp "$APK" "$STAGE/release.apk"
 APK="$STAGE/release.apk"
+"$TOOLS/zipalign" -c -P 16 4 "$APK" || fail 'APK alignment check failed for 16 KiB pages'
 "$TOOLS/apksigner" verify --verbose --print-certs "$APK" > "$STAGE/signing.txt"
 grep -q '^Signer #1 certificate DN:' "$STAGE/signing.txt" || fail 'Missing release signer'
 if grep -qi 'CN=Android Debug' "$STAGE/signing.txt"; then
