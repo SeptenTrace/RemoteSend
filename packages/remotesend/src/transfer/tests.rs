@@ -348,3 +348,65 @@ async fn impossible_file_size_is_rejected_before_receiving_data() {
             .is_err()
     );
 }
+
+/// Exercise the real stream and on-disk resume path beyond a 32-bit offset.
+/// Run with `cargo test -p remotesend --release resumes_above_four_gib -- --ignored`.
+#[tokio::test]
+#[ignore = "writes over 4 GiB to the local filesystem"]
+async fn resumes_above_four_gib() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const BOUNDARY: u64 = 1 << 32;
+    const SIZE: u64 = BOUNDARY + (128 << 20) + 317;
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("large.bin");
+    let inbox = dir.path().join("inbox");
+    let mut file = fs::File::create(&source).unwrap();
+    file.set_len(SIZE).unwrap();
+    for offset in [0, BOUNDARY - 4, BOUNDARY + (2 << 20), SIZE - 13] {
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(b"unaligned-tag").unwrap();
+    }
+    drop(file);
+    let files = [source];
+    let (client, server) = duplex(BUFFER * 2);
+    let sender = async {
+        let (mut r, mut w) = split(client);
+        send(&mut r, &mut w, &files, progress()).await
+    };
+    let interrupted = async {
+        let (r, mut w) = split(server);
+        // End the connection in the middle of a block after the 4 GiB boundary.
+        let mut r = r.take(BOUNDARY + (1 << 20) + 65536);
+        receive(&mut r, &mut w, &inbox, PEER, progress()).await
+    };
+    let (tx, rx) = tokio::join!(sender, interrupted);
+    assert!(tx.is_err() && rx.is_err());
+    assert!(!inbox.join("large.bin").exists());
+    let partial = fs::read_dir(inbox.join(".remotesend-v1"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| entry.path().extension() == Some(std::ffi::OsStr::new("part")))
+        .unwrap()
+        .metadata()
+        .unwrap()
+        .len();
+    assert_eq!(partial, BOUNDARY + (1 << 20));
+
+    let (client, server) = duplex(BUFFER * 2);
+    let sender = async {
+        let (mut r, mut w) = split(client);
+        send(&mut r, &mut w, &files, progress()).await
+    };
+    let (sent, received) = tokio::join!(sender, receive_from(server, &inbox));
+    let receipts = received.unwrap();
+    assert_eq!(sent.unwrap(), receipts);
+    assert_eq!(receipts[0].resumed, partial);
+    assert_eq!(receipts[0].size, SIZE);
+    for path in [&files[0], &inbox.join("large.bin")] {
+        let mut file = fs::File::open(path).unwrap();
+        let mut hasher = blake3::Hasher::new();
+        assert_eq!(std::io::copy(&mut file, &mut hasher).unwrap(), SIZE);
+        assert_eq!(hasher.finalize().to_hex().as_str(), receipts[0].blake3);
+    }
+}
