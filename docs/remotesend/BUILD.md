@@ -15,9 +15,10 @@ cargo test --locked -p rust_lib_localsend_app
 cargo test --locked -p server
 cargo build --locked --release -p remotesend
 python3 support/tests/remotesend_cli.py
+python3 -B support/tests/remotesend_recovery.py
 ```
 
-The default CLI check uses two private profiles and local QUIC. Run `python3 support/tests/remotesend_cli.py --ipv6-only` on a host with a usable non-loopback IPv6 address. The test reports a skip when none is available. Set `REMOTESEND_TEST_IPV6=1` for the optional strict IPv6 test in the MCP suite. For a large-file test, allow over 8 GiB of free space and run `cargo test --locked -p remotesend --release resumes_above_four_gib -- --ignored`. For a public relay check, explicitly run `python3 support/tests/remotesend_cli.py --relay-only`. The latter transfers a small synthetic sample over the Internet.
+The default CLI check uses two private profiles and local QUIC. On macOS and Linux the recovery check limits the size of files written by a temporary receiver process, interrupts its second file after 4 MiB plus 7 bytes and restarts that profile. It verifies that one sender process completes all three files in two attempts. Allow time for QUIC loss detection. Run `python3 support/tests/remotesend_cli.py --ipv6-only` on a host with a usable non-loopback IPv6 address. The test reports a skip when none is available. Set `REMOTESEND_TEST_IPV6=1` for the optional strict IPv6 test in the MCP suite. For a large-file test, allow over 8 GiB of free space and run `cargo test --locked -p remotesend --release resumes_above_four_gib -- --ignored`. For a public relay check, explicitly run `python3 support/tests/remotesend_cli.py --relay-only`. The latter transfers three synthetic bytes over the Internet, then checks that the direct-start gate blocks another payload on that relay.
 
 ## Build installable previews
 

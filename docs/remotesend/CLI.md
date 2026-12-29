@@ -12,7 +12,7 @@ On the other device, run `remotesend --json --name Desktop pair --as Laptop` and
 | --- | --- |
 | `devices` | Probe known peers. Each record includes ID, name, local receive policy, online state and route. |
 | `probe --to ID [--wait 6] [--ipv6-only]` | Probe one paired receiver without announcing or sending files. The reply includes `initial_path`, `path`, `route` and `elapsed_ms`. |
-| `send --to ID [--ipv6-only] -- one two` | Wait for verified receipts. Requires a paired ID or unique exact peer name. |
+| `send --to ID [--ipv6-only] [--require-direct-start] -- one two` | Wait for verified receipts. Requires a paired ID or unique exact peer name. |
 | `trust ID --auto-accept true` | Give this peer permission to deliver arbitrary files to this receiver. Use `false` to revoke unattended access. |
 | `receive` | Run a headless receiver until interrupted. `--once` exits after one successful batch. |
 | `invite --auto-accept --receive` | Pair, grant unattended delivery to the pairing peer and leave the receiver running. Use only for a private, verified invitation. |
@@ -33,6 +33,16 @@ remotesend --json send --to Phone --ipv6-only -- ./photo.png
 `--wait` accepts 1–8 seconds, default 6. It gives an established relay connection extra time to switch to a selected direct path. A working direct path can return immediately. The initial handshake has a separate timeout of up to 18 seconds. The total includes the authenticated ping. If a direct connection completes the handshake but stalls for two seconds on its ping, the CLI retries just that ping on a fresh connection within the original ten-second control budget. The `attempts` field counts these probes. An explicit denial ends the request immediately. A probe neither requests consent nor uploads a test file.
 
 `--ipv6-only` disables IPv4, Internet discovery and relay transport for that sender process. It cannot be combined with a forced or custom relay. It requires a usable saved IPv6 address and a reachable receiver. A failed strict probe can reflect stale hints or a firewall even when automatic routing can establish direct IPv6 with relay coordination. Normal sends retain IPv4 and relay fallback.
+
+## Large files
+
+```sh
+remotesend --json send --to Phone --require-direct-start -- ./movie.mp4
+```
+
+This optional gate allows the relay to help discover a direct route. On each connection, the sender waits up to eight seconds for a selected IP path, counting hashing and resume negotiation against that wait. It checks again at the first payload write. If the path is still relayed or unknown, the CLI exits with `ok=false` and `code=direct_required`. No automatic downgrade follows. Approval, metadata, completed earlier files or earlier attempts may already have occurred. Fully verified duplicates need no gate. A subsequent migration can still carry data over a relay. Use `--relay off` to exclude relay transport and public discovery throughout.
+
+After an approved connection times out or resets, the sender can reconnect at most twice, with one- and two-second backoffs. QUIC loss detection and handshakes take additional time. The receiver must advertise support and still allow unattended delivery. A manual decision, a legacy peer, a denial, an explicit cancellation, a changed source or a failed verification never authorizes an automatic retry. Reconnects retain all path restrictions. An explicit repeat command is still available after a failure.
 
 ## Structured sends
 
@@ -60,12 +70,15 @@ With `--json`, stdout contains one JSON object per event. `invite` and `receive`
 | `peer`, `route` | Authenticated public ID and route at completion. The route is `direct`, `relay` or `unknown`. |
 | `initial_path`, `path` | Selected path at connection setup and final observation. Each is `ipv6`, `ipv4`, `relay` or `unknown`. |
 | `payload_path` | Selected path immediately before the first new file data. Null when no payload is needed, including a fully resumed batch. |
-| `bytes_sent`, `bytes_per_second` | New payload bytes and mean payload rate over the operation including negotiation and hashing. |
+| `attempts`, `elapsed_ms` | Upload attempts including reconnects (1–3), and wall time for the send in milliseconds. Busy responses do not start a new attempt. |
+| `path_changes` | Observed transitions between known selected paths. Sampling can miss short changes. |
+| `bytes_sent` | Sum of `size - resumed` over verified file receipts. Already confirmed files retain their original receipts on reconnect. |
+| `payload_bytes_written`, `bytes_per_second` | File bytes accepted by the local transport across all attempts and their mean rate over the entire operation. Excludes framing and transport overhead. Use network metering for billed usage. |
 | `files[].name` | Published filename, including collision suffix if any. |
 | `files[].size`, `files[].resumed` | Total file length and previously verified bytes. A complete retry may send zero new bytes. |
 | `files[].blake3` | Content digest checked by both ends. This detects corruption, not malicious content. |
 
-The receiver publishes completed files individually. If a batch stops midway, earlier files remain. Resend the same files to the same identity to reuse the verified prefix. A declined request is final. A busy response after a dropped connection triggers bounded retries. The CLI accepts up to 1,024 regular files and 16 TiB per batch subject to storage and platform limits. Directories, unsafe names and source symlinks are rejected. No recompression is performed.
+Receiver activity exposes the verified offset in `resumed` and the current `attempt`. Completed rows include `batch_complete`. A receiver using `--once` waits for an entire successful batch even if an earlier batch published some files before failing. The receiver publishes completed files individually. If a batch stops midway, earlier files remain. Resend the same files to the same identity to reuse the verified prefix. A declined request is final. A busy response after a dropped connection triggers bounded retries. The CLI accepts up to 1,024 regular files and 16 TiB per batch subject to storage and platform limits. Directories, unsafe names and source symlinks are rejected. No recompression is performed.
 
 ## Configuration
 

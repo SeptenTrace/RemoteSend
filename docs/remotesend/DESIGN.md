@@ -23,6 +23,16 @@ A paired ping can request up to four current IPv6 global unicast sockets. These 
 
 Automatic mode uses Iroh's path selection. It can choose IPv6 when both paths are competitive and keep a faster IPv4 path. Only a selected IP path ends the pre-payload wait. Hash and resume work count toward the 2.5 second budget, or 6 seconds for batches of at least 4 MiB. A verified duplicate needs no payload wait. A forced relay skips that wait too. The strict IPv6 sender binds a single IPv6 socket with no lookup or relay. It never enables incoming uploads.
 
+## Recovery for one-off uploads
+
+[Syncthing’s block exchange](https://docs.syncthing.net/specs/bep-v1.html) reuses verified data and its [connection manager](https://docs.syncthing.net/users/relaying.html) can replace a relayed path with a direct one. RemoteSend leaves live path selection to Iroh. It keeps the one-off send contract without maintaining a directory index, synchronizing deletions or opening a separate TCP listener.
+
+During the required BLAKE3 pass, the sender retains at most 256 temporary hash states for the current file. An arbitrary resume offset is verified from the nearest previous state. The spacing scales with file size and starts at 4 MiB. The full scan remains necessary on every reopen, and the receiver still hashes the on-disk partial and verifies the complete file. A bad prefix restarts at byte zero. This optimizes the extra read on the sender and does not implement out-of-order block exchange.
+
+A receiver with an unattended grant returns an optional `resume_epoch` in the authenticated acceptance. An automatic retry uses the distinct `resume` request with that generation, a bounded attempt number and the remaining summary. A new pairing, cancellation or permission change invalidates the generation. The receiver must also validate the peer key and current grant under the same lock that starts the job. A missing generation disables automatic retries. An older receiver cannot interpret the new request as an ordinary send.
+
+The sender retains confirmed receipts in memory, rechecks metadata when opening each source and compares the outstanding offer digest on reconnect. It never replays confirmed files within a single operation. A failure to obtain the last receipt can lead to a re-offer, which the receiver verifies against disk. No file data is persisted by the relay.
+
 ## Upstream maintenance
 
 Keep the upstream Git remote fetch-only in development. Keep the original package names, license, LocalSend protocol and existing Rust/Flutter bridge. Keep the remote engine, UI and documentation in dedicated paths. Review upstream changes to trust, storage, discovery, packaging and lifecycle before updating the baseline. Submit no RemoteSend-specific changes upstream.

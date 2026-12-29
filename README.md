@@ -2,7 +2,7 @@
 
 Send an original file from a computer to a phone, even when they are on different networks. Use the familiar nearby sharing flow from [LocalSend](https://github.com/localsend/localsend), or pair once and tell an agent which device should receive a file.
 
-**0.1.1 preview** · [中文指南](docs/remotesend/QUICKSTART.zh-CN.md) · [Test results and release gates](docs/remotesend/PROGRESS.md) · [Build instructions](docs/remotesend/BUILD.md) · [Self-host a relay](docs/remotesend/RELAY.md)
+**0.1.2 preview** · [中文指南](docs/remotesend/QUICKSTART.zh-CN.md) · [Test results and release gates](docs/remotesend/PROGRESS.md) · [Build instructions](docs/remotesend/BUILD.md) · [Self-host a relay](docs/remotesend/RELAY.md)
 
 The preview targets macOS and Android first. It runs alongside LocalSend. The apps use separate IDs, preferences, keys and listening ports. Nearby sharing remains available with Internet features off. Use **Receive** and **Send** for LocalSend-compatible LAN sharing. Use **Remote** for paired transfers on any reachable network.
 
@@ -26,7 +26,11 @@ remotesend --json probe --to Phone
 remotesend --json send --to Phone -- "./original.jpg" "./video with spaces.mp4"
 ```
 
-A successful send returns the paired public ID, selected route, bytes sent, average speed and a verified receipt per file. Use the full ID for automation. Duplicate names are rejected. Read newline-delimited JSON on stdout and check the exit status. An interrupted send can be retried with the same inputs. Verified bytes are reused, completed files are skipped if unchanged, and conflicting files get new names.
+A successful send returns the paired public ID, selected route, bytes sent, average speed and a verified receipt per file. Use the full ID for automation. If two paired devices share a name, select one by ID. Read newline-delimited JSON on stdout and check the exit status. An interrupted send can be retried with the same inputs. Verified bytes are reused, completed files are skipped if unchanged, and conflicting files get new names.
+
+With 0.1.2 on both devices, an auto-accepted upload can reconnect twice after network loss. It keeps completed receipts and resumes the first unfinished file. Manual approval remains valid for a single attempt. Older receivers still support explicit retries.
+
+For large files, add `--require-direct-start` to `send` or set `require_direct_start` in the [Codex tool](integrations/mcp/README.md). This permits relay-assisted setup and waits for a direct path before writing new content on each connection. A later network change can still move the connection to a relay. Use `--relay off` for a fully direct session without relay assistance.
 
 The app and CLI have separate identities. A CLI profile has one owner at a time. To receive on a computer, pair its receiving profile and enable auto-accept for the chosen peer, then keep `remotesend --json receive` running. Without that permission the headless receiver rejects the transfer. `devices` and `send` will never enable incoming file delivery. See [CLI operations and limits](docs/remotesend/CLI.md).
 

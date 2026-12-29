@@ -1,6 +1,16 @@
 # RemoteSend development log
 
-**0.1.1 preview · 2026-12-30.** The scope below records what each test actually covered. A successful build alone does not establish device compatibility.
+**0.1.2 preview · 2026-12-30.** The scope below records what each test actually covered. A successful build alone does not establish device compatibility.
+
+## Large-file recovery · 0.1.2
+
+* **Transfer policy.** Normal sends keep automatic routing. The optional CLI and MCP direct-start check waits for a selected IP path on each upload connection. A public relay-only check between two disposable CLI profiles delivered three bytes with ordinary settings. A second guarded send returned `direct_required`, published no file and wrote no file content at the receiver. Live path migration remains possible after a successful start.
+* **Recovery.** A local three-file test interrupted the temporary receiver seven bytes past the 4 MiB boundary. One sender process finished in two attempts, with the first receipt preserved and the second file resumed at 4,194,311 bytes. Independent SHA-256 and fixed BLAKE3 comparisons passed. The same test now runs in Linux CI. A real MCP stdio call separately recovered at 786,432 bytes after restarting its temporary receiver.
+* **Signed Android upgrade.** Installed arm64 build 3 over build 2 on an Android 14 lab phone without changing its identity or grant. The new Mac CLI sent 4,194,397 bytes to the old app. Both CLI generations sent fresh samples of that size to the upgraded phone. Repeat sends wrote zero new bytes, and independent SHA-256 checks passed while the display was asleep.
+* **Recovery on a sleeping handset.** A Mac sent three files over local Wi-Fi with relays disabled. A lab script force-stopped the signed app during a 268,435,645-byte file, waited three seconds and explicitly relaunched it. The original sender reconnected and resumed at 55,312,384 bytes. All three SHA-256 values matched. The first payload used IPv4 and the last observation used IPv6. Android does not restart a force-stopped app on its own.
+* **Performance and trust.** The release test resumed above 4 GiB. In that fixture the temporary checkpoint layout reduces the extra sender prefix read from 4,097 MiB to 5 MiB after the full scan. A metered test at 8 MiB plus 17 bytes read only 17 more bytes. Tests reject a stale reconnect after cancellation and receiver restart, revocation, a changed outstanding digest, or a missing direct path. The app displays verified reuse, reconnect attempts and estimated time remaining.
+* **Coverage.** The app passed 224 tests and static analysis. Isolates passed 33 with five skips. RemoteSend Rust passed 37 regular tests plus the optional large-offset case. LocalSend core passed 183, the bridge passed four and the signaling server passed 17. The MCP suite passed 16 with its opt-in IPv6-only case skipped. The new Android APK, ad hoc macOS disk image and both macOS CLI archives passed their packaging checks.
+* **Still open.** Off-site Wi-Fi throughput, large cellular transfers and an actual Wi-Fi to cellular handover remain field tests. This release does not include a second direct TCP transport. [Design and limits](DESIGN.md) · [Large-file commands](CLI.md#large-files)
 
 ## IPv6 preview · 0.1.1
 
@@ -55,7 +65,7 @@ Repeated direct probes on the sleeping handset exposed intermittent missing cont
 
 ## Automated checks
 
-The merged Flutter app passed 220 tests and static analysis. Isolate tests passed 33 with five skips on this host. Rust tests include 183 original-core checks with LAN regressions, authenticated paired endpoints, native bridge lifecycle, the signaling server and a large-stream test. The optional [MCP adapter](../../integrations/mcp/README.md) passed 13 checks including real stdio, rejection of an unlisted paired device, cancellation cleanup and interrupted batch recovery. [Earlier Linux CI for the MCP adapter](https://github.com/SeptenTrace/RemoteSend/actions/runs/52549354596). The [desktop workflow](https://github.com/SeptenTrace/RemoteSend/actions/runs/52543553645) checks packaged libraries and a live LAN listener on fresh runners.
+In the earlier preview, the merged Flutter app passed 220 tests and static analysis. Isolate tests passed 33 with five skips on this host. Rust tests include 183 original-core checks with LAN regressions, authenticated paired endpoints, native bridge lifecycle, the signaling server and a large-stream test. The optional [MCP adapter](../../integrations/mcp/README.md) passed 13 checks including real stdio, rejection of an unlisted paired device, cancellation cleanup and interrupted batch recovery. [Earlier Linux CI for the MCP adapter](https://github.com/SeptenTrace/RemoteSend/actions/runs/52549354596). The [desktop workflow](https://github.com/SeptenTrace/RemoteSend/actions/runs/52543553645) checks packaged libraries and a live LAN listener on fresh runners.
 
 ## Stable release gates
 
