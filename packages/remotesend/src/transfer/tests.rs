@@ -1,0 +1,200 @@
+use super::*;
+use std::fs;
+use tempfile::tempdir;
+use tokio::io::{DuplexStream, duplex, split};
+
+const PEER: &str = "authenticated-test-peer";
+
+fn progress() -> Progress {
+    Arc::new(|_, done, total| assert!(done <= total))
+}
+
+async fn transfer(paths: &[PathBuf], inbox: &Path) -> Vec<Receipt> {
+    let (client, server) = duplex(8192);
+    let tx = async move {
+        let (mut r, mut w) = split(client);
+        send(&mut r, &mut w, paths, progress()).await
+    };
+    let rx = async move {
+        let (mut r, mut w) = split(server);
+        receive(&mut r, &mut w, inbox, PEER, progress()).await
+    };
+    let (sent, received) = timeout(Duration::from_secs(10), async { tokio::join!(tx, rx) })
+        .await
+        .unwrap();
+    let received = received.unwrap();
+    assert_eq!(sent.unwrap(), received);
+    received
+}
+
+fn offer(name: &str, data: &[u8]) -> Offer {
+    Offer {
+        name: name.into(),
+        size: data.len() as u64,
+        blake3: blake3::hash(data).to_hex().to_string(),
+    }
+}
+
+async fn partial_upload(inbox: &Path, name: &str, original: &[u8], body: &[u8]) {
+    // Write exactly part of a real stream, then signal EOF before completion.
+    let (mut client, server) = duplex(8192);
+    let sender = async {
+        write_frame(&mut client, Frame::Batch { count: 1 })
+            .await
+            .unwrap();
+        write_frame(&mut client, Frame::Offer(offer(name, original)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_frame(&mut client).await.unwrap(),
+            Frame::Resume { offset: 0, .. }
+        ));
+        write_frame(&mut client, Frame::Start { offset: 0 })
+            .await
+            .unwrap();
+        client.write_all(body).await.unwrap();
+        client.shutdown().await.unwrap();
+        assert!(read_frame(&mut client).await.is_err());
+    };
+    let ((), result) = tokio::join!(sender, receive_from(server, inbox));
+    assert!(result.is_err());
+    assert!(!inbox.join(name).exists());
+}
+
+async fn receive_from(server: DuplexStream, inbox: &Path) -> Result<Vec<Receipt>> {
+    let (mut r, mut w) = split(server);
+    receive(&mut r, &mut w, inbox, PEER, progress()).await
+}
+
+#[tokio::test]
+async fn transfers_batches_empty_files_and_unicode_without_overwriting() {
+    let dir = tempdir().unwrap();
+    let inbox = dir.path().join("inbox");
+    fs::create_dir(&inbox).unwrap();
+    let one = dir.path().join("风景.jpg");
+    let two = dir.path().join("empty");
+    let bytes = (0..BUFFER * 4 + 13).map(|i| i as u8).collect::<Vec<_>>();
+    fs::write(&one, &bytes).unwrap();
+    fs::write(&two, []).unwrap();
+    fs::write(inbox.join("风景.jpg"), b"keep").unwrap();
+    let files = [one, two];
+    let receipts = transfer(&files, &inbox).await;
+    assert_eq!(receipts[0].name, "风景 (1).jpg");
+    assert_eq!(receipts[0].blake3, blake3::hash(&bytes).to_hex().as_str());
+    assert_eq!(receipts[1].size, 0);
+    assert_eq!(fs::read(inbox.join("风景.jpg")).unwrap(), b"keep");
+    assert_eq!(fs::read(inbox.join("风景 (1).jpg")).unwrap(), bytes);
+    assert_eq!(fs::metadata(inbox.join("empty")).unwrap().len(), 0);
+
+    // Covers retries after lost receipts, including empty files and collisions.
+    let retried = transfer(&files, &inbox).await;
+    assert_eq!(retried[0].name, receipts[0].name);
+    assert_eq!(retried[0].resumed, bytes.len() as u64);
+    assert_eq!(retried[1], receipts[1]);
+    assert!(!inbox.join("风景 (2).jpg").exists());
+
+    fs::write(inbox.join("风景 (1).jpg"), vec![0; bytes.len()]).unwrap();
+    let edited = transfer(&files, &inbox).await;
+    assert_eq!(edited[0].name, "风景 (2).jpg");
+    assert_eq!(edited[0].resumed, 0);
+    assert_eq!(
+        fs::read(inbox.join("风景 (1).jpg")).unwrap(),
+        vec![0; bytes.len()]
+    );
+}
+
+#[tokio::test]
+async fn interruption_resumes_verified_blocks_only() {
+    let dir = tempdir().unwrap();
+    let inbox = dir.path().join("inbox");
+    let path = dir.path().join("film.mp4");
+    let bytes = vec![42; BUFFER * 3 + 1];
+    fs::write(&path, &bytes).unwrap();
+    partial_upload(&inbox, "film.mp4", &bytes, &bytes[..BUFFER + 3]).await;
+    let receipts = transfer(&[path], &inbox).await;
+    assert_eq!(receipts[0].resumed, BUFFER as u64);
+    assert_eq!(fs::read(inbox.join("film.mp4")).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn corrupt_body_is_never_published_and_stale_prefix_restarts() {
+    let dir = tempdir().unwrap();
+    let inbox = dir.path().join("inbox");
+    let path = dir.path().join("data.bin");
+    let bytes = vec![42; BUFFER + 5];
+    fs::write(&path, &bytes).unwrap();
+    partial_upload(&inbox, "data.bin", &bytes, &vec![13; bytes.len()]).await;
+    let receipts = transfer(&[path], &inbox).await;
+    assert_eq!(receipts[0].resumed, 0);
+    assert_eq!(fs::read(inbox.join("data.bin")).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn malformed_batch_and_frame_lengths_are_rejected_before_allocation() {
+    let temp = tempdir().unwrap();
+    for count in [0, MAX_FILES + 1, usize::MAX] {
+        let (mut tx, rx) = duplex(8192);
+        write_frame(&mut tx, Frame::Batch { count }).await.unwrap();
+        assert!(receive_from(rx, temp.path()).await.is_err());
+    }
+    for len in [0, MAX_FRAME as u32 + 1, u32::MAX] {
+        let (mut tx, rx) = duplex(8192);
+        tx.write_u32(len).await.unwrap();
+        assert!(receive_from(rx, temp.path()).await.is_err());
+    }
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn rejects_invalid_offers_without_creating_files() {
+    let dir = tempdir().unwrap();
+    let inbox = dir.path().join("inbox");
+    let mut oversized = offer("file", b"");
+    oversized.size = u64::MAX;
+    let mut malformed = offer("file", b"");
+    malformed.blake3 = "f".into();
+    for invalid in [oversized, malformed, offer("../escape", b"hello")] {
+        let (mut tx, rx) = duplex(8192);
+        write_frame(&mut tx, Frame::Batch { count: 1 })
+            .await
+            .unwrap();
+        write_frame(&mut tx, Frame::Offer(invalid)).await.unwrap();
+        assert!(receive_from(rx, &inbox).await.is_err());
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn names_are_portable_and_cannot_address_private_state() {
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "../x",
+        "/tmp/x",
+        "C:\\name",
+        "a:b",
+        "x\0.bin",
+        "a\nb",
+        "a\u{202e}b",
+        "a.",
+        "a ",
+        "COM1.txt",
+        "LPT².z",
+        "cOn",
+        "aux .mp4",
+        ".RemoteSend-v1",
+        &"x".repeat(256),
+    ] {
+        assert!(storage::validate_name(invalid).is_err(), "{invalid:?}");
+    }
+    for valid in [
+        ".env",
+        "file.tar.gz",
+        "风景图📸.jpg",
+        "com10.mp3",
+        &"x".repeat(255),
+    ] {
+        storage::validate_name(valid).unwrap();
+    }
+}
