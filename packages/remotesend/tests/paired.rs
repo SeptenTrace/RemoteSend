@@ -151,3 +151,32 @@ async fn bad_profiles_and_unsafe_relays_fail_closed() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn cancelling_an_invitation_interrupts_relay_discovery() -> Result<()> {
+    // Keep discovery waiting on a loopback listener that never completes TLS.
+    // The invitation must not silently reappear as a direct-only ticket.
+    let stalled = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let dir = tempdir()?;
+    let mut cfg = config(dir.path(), "offline");
+    cfg.relay = Some(format!("https://{}/", stalled.local_addr()?));
+    let node = Node::start(cfg, false).await?;
+    let invite = node.invite(true);
+    tokio::pin!(invite);
+    assert!(
+        timeout(Duration::from_millis(100), &mut invite)
+            .await
+            .is_err()
+    );
+    assert_eq!(node.status()["relay_connected"], false);
+    node.cancel_invite();
+    assert!(timeout(Duration::from_secs(1), invite).await?.is_err());
+    assert!(!node.inviting());
+    node.close().await;
+    assert!(
+        timeout(Duration::from_secs(1), node.invite(true))
+            .await?
+            .is_err()
+    );
+    Ok(())
+}

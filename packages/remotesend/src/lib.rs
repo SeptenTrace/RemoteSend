@@ -32,7 +32,7 @@ const CONNECT: Duration = Duration::from_secs(18);
 const CONTROL: Duration = Duration::from_secs(10);
 const DECIDE: Duration = Duration::from_secs(75);
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct Config {
     pub home: PathBuf,
     pub inbox: PathBuf,
@@ -56,6 +56,7 @@ struct Request {
 struct Access {
     db: Store,
     invite: Option<Invite>,
+    preparing_invite: CancellationToken,
     pending: HashMap<String, Request>,
     seen: HashMap<EndpointId, (Instant, &'static str)>,
 }
@@ -146,6 +147,7 @@ impl Node {
             access: Mutex::new(Access {
                 db,
                 invite: None,
+                preparing_invite: CancellationToken::new(),
                 pending: HashMap::new(),
                 seen: HashMap::new(),
             }),
@@ -171,6 +173,11 @@ impl Node {
     }
     pub async fn close(&self) {
         self.stop.cancel();
+        {
+            let mut access = self.access.lock().unwrap();
+            access.invite = None;
+            access.pending.clear();
+        }
         self.ep.close().await;
         let workers = std::mem::take(&mut *self.workers.lock().unwrap());
         for worker in workers {
@@ -202,14 +209,26 @@ impl Node {
     }
 
     pub async fn invite(&self, auto: bool) -> Result<Value> {
+        let cancel = self.stop.child_token();
+        {
+            let mut access = self.access.lock().unwrap();
+            access.preparing_invite.cancel();
+            access.preparing_invite = cancel.clone();
+            access.invite = None;
+        }
         if !matches!(self.relays, RelayMode::Disabled) {
-            let _ = timeout(Duration::from_secs(5), self.ep.online()).await;
+            tokio::select! {
+                _ = cancel.cancelled() => bail!("invitation cancelled"),
+                _ = timeout(Duration::from_secs(5), self.ep.online()) => {},
+            }
         }
         let addr = self.ep.addr();
         ensure!(!addr.is_empty(), "no available network path");
         let token = rand::random();
         let ticket = Ticket { addr, token }.encode()?;
-        self.access.lock().unwrap().invite = Some(Invite {
+        let mut access = self.access.lock().unwrap();
+        ensure!(!cancel.is_cancelled(), "invitation cancelled");
+        access.invite = Some(Invite {
             token,
             expires: Instant::now() + INVITE,
             auto,
@@ -280,7 +299,9 @@ impl Node {
         deadline: Duration,
     ) -> Result<(Connection, SendStream, RecvStream, Reply)> {
         let conn = self.connect(addr).await?;
-        let (mut tx, mut rx) = conn.open_bi().await?;
+        let (mut tx, mut rx) = timeout(CONTROL, conn.open_bi())
+            .await
+            .context("timed out opening control stream")??;
         timeout(CONTROL, wire::write(&mut tx, &hello)).await??;
         let reply: Reply = timeout(deadline, wire::read(&mut rx))
             .await
@@ -372,7 +393,9 @@ impl Node {
     }
 
     pub fn cancel_invite(&self) {
-        self.access.lock().unwrap().invite = None;
+        let mut access = self.access.lock().unwrap();
+        access.preparing_invite.cancel();
+        access.invite = None;
     }
 
     pub fn cancel(&self, peer: &str) -> Result<()> {
@@ -587,10 +610,16 @@ impl Node {
             if pending.len() >= 8 {
                 pending.join_next().await;
             }
+            if self.stop.is_cancelled() {
+                break;
+            }
             let node = self.clone();
             pending.spawn(async move {
                 let when = Instant::now();
-                let reply = node.request(p.addr, Hello::Ping, CONTROL).await;
+                let reply = tokio::select! {
+                    _ = node.stop.cancelled() => return,
+                    result = node.request(p.addr, Hello::Ping, CONTROL) => result,
+                };
                 if let Ok((conn, mut tx, _, Reply::Ok)) = reply {
                     let _ = tx.finish();
                     node.mark(&conn);
@@ -606,14 +635,64 @@ impl Node {
     }
     async fn monitor(self: Arc<Self>) {
         loop {
-            tokio::select! {
-                _=self.stop.cancelled()=>break,
-                _=self.refresh()=>{},
-            }
+            // Drain the refresh JoinSet on shutdown so no detached probe can
+            // retain this profile's file lock after close() returns.
+            self.refresh().await;
             tokio::select! {
                 _=self.stop.cancelled()=>break,
                 _=sleep(Duration::from_secs(20))=>{},
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::endpoint::QuicTransportConfig;
+
+    #[tokio::test]
+    async fn peer_without_stream_credit_cannot_stall_control_requests() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let client = Node::start(
+            Config {
+                home: dir.path().join("profile"),
+                inbox: dir.path().join("inbox"),
+                name: "sender".into(),
+                relay: Some("off".into()),
+                relay_only: false,
+            },
+            false,
+        )
+        .await?;
+        let peer = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .transport_config(
+                QuicTransportConfig::builder()
+                    .max_concurrent_bidi_streams(0u32.into())
+                    .build(),
+            )
+            .bind()
+            .await?;
+        let addr = peer.addr();
+        let accepting = tokio::spawn(async move {
+            let incoming = peer.accept().await.context("peer closed")?;
+            let conn = incoming.await?;
+            conn.closed().await;
+            Ok::<_, anyhow::Error>(())
+        });
+        let result = timeout(
+            CONTROL + Duration::from_secs(5),
+            client.request(addr, Hello::Ping, CONTROL),
+        )
+        .await?;
+        let error = result
+            .err()
+            .context("peer granted unexpected stream credit")?;
+        assert_eq!(error.to_string(), "timed out opening control stream");
+        client.close().await;
+        timeout(Duration::from_secs(5), accepting).await???;
+        Ok(())
     }
 }
