@@ -1,0 +1,41 @@
+name: RemoteSend unsigned iOS build
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: flutter-actions/setup-flutter@v4
+        with:
+          version: "3.41.9"
+          channel: stable
+      - run: |
+          rustup toolchain install --profile minimal
+          rustup target add aarch64-apple-ios
+      - name: Compile and check native entry points
+        working-directory: app
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build ios --release --no-pub --no-codesign
+          cd build/ios/iphoneos
+          id=$(plutil -extract CFBundleIdentifier raw Runner.app/Info.plist)
+          [[ "$id" = io.github.septentrace.remotesend ]]
+          nm -gU Runner.app/Frameworks/rust_lib_localsend_app.framework/rust_lib_localsend_app > symbols.txt
+          grep -w _remotesend_command_v1 symbols.txt
+          grep -w _remotesend_free_v1 symbols.txt
+          ditto -c -k --keepParent Runner.app RemoteSend-ios-arm64-unsigned.zip
+          shasum -a 256 RemoteSend-ios-arm64-unsigned.zip > RemoteSend-ios-arm64-unsigned.zip.sha256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: remotesend-ios-unsigned
+          path: app/build/ios/iphoneos/RemoteSend-ios-arm64-unsigned.zip*
+          if-no-files-found: error
