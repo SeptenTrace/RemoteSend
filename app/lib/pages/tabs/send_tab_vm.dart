@@ -14,6 +14,7 @@ import 'package:localsend_app/provider/network/scan_facade.dart';
 import 'package:localsend_app/provider/network/send_provider.dart';
 import 'package:localsend_app/provider/selection/selected_sending_files_provider.dart';
 import 'package:localsend_app/provider/settings_provider.dart';
+import 'package:localsend_app/util/lan_target.dart';
 import 'package:localsend_app/widget/dialogs/add_file_dialog.dart';
 import 'package:localsend_app/widget/dialogs/address_input_dialog.dart';
 import 'package:localsend_app/widget/dialogs/favorite_dialog.dart';
@@ -228,7 +229,7 @@ class SendTabInitAction extends AsyncGlobalAction {
   @override
   Future<void> reduce() async {
     final devices = ref.read(nearbyDevicesProvider).devices;
-    if (devices.isEmpty) {
+    if (needsLanScan(devices.values, ref.read(localIpProvider).localIps)) {
       await dispatchAsync(StartSmartScan());
     }
   }

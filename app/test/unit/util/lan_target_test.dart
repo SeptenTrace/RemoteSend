@@ -60,6 +60,18 @@ void main() {
     });
   }
 
+  test('a co-installed app must not prevent the initial smart scan', () {
+    final local = [device.ip!];
+    final multi = device.copyWith(
+      ip: 'fe80::9%3',
+      channels: [HttpChannel(host: device.ip!, port: device.port, https: true)],
+    );
+    expect(needsLanScan([], local), isTrue);
+    expect(needsLanScan([device], local), isTrue);
+    expect(needsLanScan([multi], local), isTrue);
+    expect(needsLanScan([device, device.copyWith(ip: '192.168.1.10')], local), isFalse);
+  });
+
   test('a recent address cannot silently select a different device', () async {
     final probes = <int>[];
     await expectLater(

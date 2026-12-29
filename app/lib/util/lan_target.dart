@@ -48,3 +48,10 @@ Future<Device> findLanTarget({
   }
   throw StateError('No available port.');
 }
+
+/// A co-installed LocalSend can register before the send tab opens, even
+/// when multicast is blocked between machines. Still run staged discovery.
+bool needsLanScan(Iterable<Device> devices, List<String> localIps) {
+  bool local(String? host) => host != null && (host == '::1' || host.startsWith('127.') || localIps.contains(host));
+  return devices.every((device) => local(device.ip) || device.channels.whereType<HttpChannel>().any((c) => local(c.host)));
+}
