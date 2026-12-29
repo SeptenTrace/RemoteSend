@@ -8,7 +8,7 @@ use activity::{Activity, Job};
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr,
-    endpoint::{Connection, RecvStream, SendStream, presets},
+    endpoint::{BindError, Connection, RecvStream, SendStream, presets},
 };
 use path::{Path, ipv6_hints, refreshed_addr, wait_direct};
 use serde::Deserialize;
@@ -185,27 +185,38 @@ impl Node {
             }
             Ok::<_, anyhow::Error>(b)
         };
-        let ep = if ipv6_only {
-            match bind(0, v6)?.bind().await {
-                Ok(ep) => ep,
-                Err(_) if v6 != 0 => bind(0, 0)?.bind().await?,
-                Err(e) => return Err(e.into()),
-            }
-        } else if config.relay_only || (v4, v6) == (0, 0) {
+        let preferred_v4 = if ipv6_only { 0 } else { v4 };
+        let ep = if config.relay_only {
             builder().bind().await?
+        } else if (preferred_v4, v6) == (0, 0) {
+            bind(0, 0)?.bind().await?
         } else {
-            match bind(v4, v6)?.bind().await {
-                Ok(ep) => ep,
-                Err(_) if v4 != 0 && v6 != 0 => {
-                    if let Ok(ep) = bind(v4, 0)?.bind().await {
-                        ep
-                    } else if let Ok(ep) = bind(0, v6)?.bind().await {
-                        ep
-                    } else {
-                        builder().bind().await?
+            // Closing a QUIC endpoint drains connections, but the runtime may
+            // still be releasing the last socket reference. Don't rotate a
+            // paired port on a transient EADDRINUSE during a quick restart.
+            let mut attempts = [15, 40, 80].into_iter();
+            loop {
+                match bind(preferred_v4, v6)?.bind().await {
+                    Ok(ep) => break ep,
+                    Err(BindError::Sockets { source, .. }) => {
+                        if source.kind() == std::io::ErrorKind::AddrInUse
+                            && let Some(delay) = attempts.next()
+                        {
+                            sleep(Duration::from_millis(delay)).await;
+                            continue;
+                        }
+                        if preferred_v4 != 0 && v6 != 0 {
+                            if let Ok(ep) = bind(preferred_v4, 0)?.bind().await {
+                                break ep;
+                            }
+                            if let Ok(ep) = bind(0, v6)?.bind().await {
+                                break ep;
+                            }
+                        }
+                        break bind(0, 0)?.bind().await?;
                     }
+                    Err(e) => return Err(e.into()),
                 }
-                Err(_) => builder().bind().await?,
             }
         };
         let sockets = ep.bound_sockets();
@@ -899,7 +910,31 @@ mod tests {
         second.close().await;
         drop(second);
         if old.1 != 0 {
-            let _busy = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, old.1))?;
+            let reserve = || async {
+                timeout(Duration::from_secs(2), async {
+                    loop {
+                        match std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, old.1)) {
+                            Ok(s) => return Ok(s),
+                            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                                sleep(Duration::from_millis(5)).await
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                })
+                .await
+            };
+            let transient = reserve().await??;
+            let release = tokio::spawn(async move {
+                sleep(Duration::from_millis(25)).await;
+                drop(transient);
+            });
+            let restarted = run().await?;
+            release.await?;
+            assert_eq!(ports(&restarted), old);
+            restarted.close().await;
+            drop(restarted);
+            let _busy = reserve().await??;
             let third = run().await?;
             let fresh = ports(&third);
             assert_eq!(fresh.0, old.0);
