@@ -381,6 +381,7 @@ class _PeerTileState extends State<_PeerTile> {
     final peer = widget.peer;
     final tr = context.trRemote;
     final active = widget.session.status?.activePaths(peer.id) ?? const <RemotePath>{};
+    final reconnecting = active.isEmpty && widget.session.status?.reconnecting(peer.id) == true;
     final online = peer.online || active.isNotEmpty;
     // Keep the order stable even if the engine returns concurrent transfers in a different order.
     final pathLabel = active.isEmpty
@@ -398,8 +399,14 @@ class _PeerTileState extends State<_PeerTile> {
               children: [
                 Text(peer.name, style: Theme.of(context).textTheme.titleMedium, maxLines: 2, overflow: TextOverflow.ellipsis),
                 Text(
-                  online ? '${tr('Online', '在线')} · $pathLabel' : tr('Offline', '离线'),
-                  style: TextStyle(color: online ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.onSurfaceVariant),
+                  reconnecting
+                      ? tr('Reconnecting…', '正在重连…')
+                      : online
+                      ? '${tr('Online', '在线')} · $pathLabel'
+                      : tr('Offline', '离线'),
+                  style: TextStyle(
+                    color: online && !reconnecting ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
                 ),
                 Text(
                   '${shortId(peer.id)} · ${peer.autoAccept ? tr('Auto-accept', '自动接收') : tr('Ask each time', '每次询问')}',
@@ -416,7 +423,7 @@ class _PeerTileState extends State<_PeerTile> {
           else
             IconButton.filledTonal(
               tooltip: tr('Send files to ${peer.name}', '发送文件到 ${peer.name}'),
-              onPressed: disabled ? null : () => _action('send'),
+              onPressed: disabled || widget.session.status?.hasOutgoing(peer.id) == true ? null : () => _action('send'),
               icon: const Icon(Icons.send_rounded),
             ),
           PopupMenuButton<String>(
@@ -511,6 +518,23 @@ class _ReceivePromptState extends State<_ReceivePrompt> {
   }
 }
 
+String _timeLeft(BuildContext context, int remaining, int bytesPerSecond) {
+  final tr = context.trRemote;
+  final seconds = (remaining / bytesPerSecond).ceil();
+  final minutes = (seconds / 60).round();
+  final hours = minutes ~/ 60;
+  final extra = minutes % 60;
+  final days = (hours / 24).round();
+  final time = switch (hours) {
+    0 when seconds < 60 => tr('$seconds s', '$seconds 秒'),
+    0 => tr('$minutes min', '$minutes 分钟'),
+    >= 24 => tr('$days d', '$days 天'),
+    _ when extra == 0 => tr('$hours h', '$hours 小时'),
+    _ => tr('$hours h $extra min', '$hours 小时 $extra 分钟'),
+  };
+  return tr('About $time left', '还需约 $time');
+}
+
 class _TransferTile extends StatelessWidget {
   final RemoteStatus state;
   final RemoteMap transfer;
@@ -544,12 +568,18 @@ class _TransferTile extends StatelessWidget {
     final done = (t['done'] as num).toInt();
     final total = (t['total'] as num).toInt();
     final speed = ((t['bytes_per_second'] as num?) ?? 0).round();
+    final offset = t['resumed'];
+    final resumed = offset is int && offset > 0 && offset <= done && offset <= total ? offset : 0;
+    final attempt = t['attempt'];
     final incoming = t['direction'] == 'receive';
     final peer = state.peerName(t['peer'] as String);
     final path = RemotePath.resolve(t['route'], t['path']);
     final complete = t['state'] == 'complete';
-    final active = t['state'] == 'active';
-    final rawError = t['error'] as String?;
+    final reconnecting = t['state'] == 'reconnecting';
+    final active = t['state'] == 'active' || reconnecting;
+    // Restored bytes count towards completion, never towards the live rate.
+    final moving = !reconnecting && active && speed > 0 && done > resumed && done < total;
+    final rawError = active ? null : t['error'] as String?;
     final cancelled = rawError == 'transfer cancelled';
     final title = name.isNotEmpty
         ? name
@@ -558,9 +588,15 @@ class _TransferTile extends StatelessWidget {
         : incoming
         ? tr('Incoming transfer', '传入文件')
         : tr('Outgoing transfer', '传出文件');
+    final connection = [
+      peer,
+      if (reconnecting) tr('Reconnecting…', '正在重连…') else if (active || path != RemotePath.unknown) _pathLabel(context, path),
+      if (attempt is int && attempt > 1 && attempt <= 3) tr('Attempt $attempt', '第 $attempt 次尝试'),
+    ];
     final details = [
-      if (active) '${done.asReadableFileSize} / ${total.asReadableFileSize}' else if (name.isNotEmpty) total.asReadableFileSize,
-      if (active) '${speed.asReadableFileSize}/s',
+      if (name.isNotEmpty) active ? '${done.asReadableFileSize} / ${total.asReadableFileSize}' : total.asReadableFileSize,
+      if (moving) ...['${speed.asReadableFileSize}/s', _timeLeft(context, total - done, speed)],
+      if (active && !reconnecting && name.isNotEmpty && done == total) tr('Finalizing', '正在确认'),
       if (complete) tr('Complete', '已完成'),
       if (cancelled) tr('Stopped', '已停止') else if (!active && !complete) tr('Failed', '失败'),
     ];
@@ -599,13 +635,21 @@ class _TransferTile extends StatelessWidget {
                 ),
             ],
           ),
-          Text(
-            !active && path == RemotePath.unknown ? peer : '$peer · ${_pathLabel(context, path)}',
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-          if (!active || name.isNotEmpty) Text(details.join(' · ')),
+          Text(connection.join(' · '), style: Theme.of(context).textTheme.bodySmall),
+          if (details.isNotEmpty) Wrap(spacing: 12, children: [for (final detail in details) Text(detail)]),
+          if (resumed > 0 && (active || complete))
+            Text(
+              complete && resumed == total
+                  ? tr('File verified. No new data needed on this attempt.', '完整文件已校验，本次无需重传。')
+                  : tr('${resumed.asReadableFileSize} verified and reused', '已校验并复用 ${resumed.asReadableFileSize}'),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
           if (incoming && complete && Theme.of(context).platform == TargetPlatform.android) AndroidReceivedActions(inbox: state.inbox, name: name),
-          if (active) LinearProgressIndicator(value: total > 0 ? (done / total).clamp(0.0, 1.0) : null, semanticsLabel: title),
+          if (active)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: LinearProgressIndicator(value: total > 0 ? (done / total).clamp(0.0, 1.0) : null, semanticsLabel: title),
+            ),
           if (rawError != null && !cancelled) Text(_failure(context, rawError), style: TextStyle(color: Theme.of(context).colorScheme.error)),
         ],
       ),

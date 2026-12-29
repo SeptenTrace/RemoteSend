@@ -98,7 +98,15 @@ class RemoteStatus {
     }..remove(RemotePath.unknown);
   }
 
-  bool get active => transfers.any((t) => t['state'] == 'active');
+  // Reconnecting keeps the job alive for polling and cancellation. The last
+  // selected path no longer describes a working connection.
+  bool reconnecting(String peer) => transfers.any((t) => t['peer'] == peer && t['state'] == 'reconnecting');
+
+  static bool _running(RemoteMap t) => t['state'] == 'active' || t['state'] == 'reconnecting';
+
+  bool hasOutgoing(String peer) => transfers.any((t) => t['peer'] == peer && t['direction'] == 'send' && _running(t));
+
+  bool get active => transfers.any(_running);
 }
 
 String shortId(String id) => id.length > 14 ? '${id.substring(0, 8)}…${id.substring(id.length - 4)}' : id;

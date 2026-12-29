@@ -406,6 +406,133 @@ void main() {
     session.dispose();
   });
 
+  testWidgets('resumes above four GiB without treating the verified offset as traffic on a narrow phone', (tester) async {
+    tester.view.physicalSize = const Size(320, 650);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 1.7;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    const resumed = 4298375168;
+    final file = {
+      ..._activeTransfer,
+      'name': '夜空 2026.mov',
+      'direction': 'receive',
+      'path': 'ipv6',
+      'attempt': 2,
+      'total': 6000000000,
+      'resumed': resumed,
+      'done': resumed,
+      'bytes_per_second': 500000,
+    };
+    backend.status['transfers'] = [file];
+    final session = backend.session();
+    await session.enable('Desk', '');
+    await _show(tester, session, chinese: true);
+    expect(find.text('Tablet · IPv6 直连 · 第 2 次尝试'), findsOneWidget);
+    expect(find.text('已校验并复用 4.3 GB'), findsOneWidget);
+    expect(find.textContaining('/s'), findsNothing);
+    expect(find.textContaining('还需约'), findsNothing);
+
+    backend.status['transfers'] = [
+      {...file, 'done': 4500000000},
+    ];
+    await session.refresh();
+    await tester.pump();
+    expect(find.text('500.0 KB/s'), findsOneWidget);
+    expect(find.text('还需约 50 分钟'), findsOneWidget);
+    expect(tester.widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).value, 0.75);
+
+    backend.status['transfers'] = [
+      {...file, 'done': 6000000000},
+    ];
+    await session.refresh();
+    await tester.pump();
+    expect(find.text('正在确认'), findsOneWidget);
+    expect(find.textContaining('还需约'), findsNothing);
+    expect(find.byTooltip('打开文件'), findsNothing);
+    backend.status['transfers'] = [
+      {...file, 'done': 6000000000, 'state': 'complete'},
+    ];
+    await session.refresh();
+    await tester.pump();
+    expect(find.text('已校验并复用 4.3 GB'), findsOneWidget);
+    expect(find.text('已完成'), findsOneWidget);
+    expect(find.byTooltip('打开文件'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(tester.takeException(), isNull);
+    session.dispose();
+  });
+
+  testWidgets('a reconnecting job remains cancellable without advertising a stale speed, path or error', (tester) async {
+    backend.status['transfers'] = [
+      {..._activeTransfer, 'path': 'ipv4', 'state': 'reconnecting', 'attempt': 2, 'error': 'connection lost'},
+    ];
+    final session = backend.session();
+    await session.enable('Desk', '');
+    await _show(tester, session);
+    expect(session.busy, isTrue);
+    expect(session.status!.activePaths('abc123'), isEmpty);
+    expect(find.text('Reconnecting…'), findsOneWidget);
+    expect(find.text('Tablet · Reconnecting… · Attempt 2'), findsOneWidget);
+    expect(find.textContaining('Online'), findsNothing);
+    expect(find.textContaining('IPv4'), findsNothing);
+    expect(find.textContaining('/s'), findsNothing);
+    expect(find.textContaining(' left'), findsNothing);
+    expect(find.textContaining('connection lost'), findsNothing);
+    expect(find.text('Failed'), findsNothing);
+    expect(tester.widget<IconButton>(find.widgetWithIcon(IconButton, Icons.send_rounded)).onPressed, isNull);
+    await _tap(tester, find.byTooltip('Stop transfers with Tablet'));
+    await _tap(tester, find.text('Stop transfers'));
+    expect(backend.last('cancel'), {'op': 'cancel', 'peer': 'abc123'});
+    expect(session.busy, isFalse);
+    expect(tester.widget<IconButton>(find.widgetWithIcon(IconButton, Icons.send_rounded)).onPressed, isNotNull);
+    session.dispose();
+  });
+
+  testWidgets('fully verified repeats, empty files and legacy receipts have distinct completion details', (tester) async {
+    final file = {..._activeTransfer, 'state': 'complete', 'done': 4000};
+    backend.status['transfers'] = [
+      {...file, 'resumed': 4000, 'attempt': 3},
+      {...file, 'name': 'empty.txt', 'done': 0, 'total': 0, 'resumed': 0},
+      {...file, 'name': 'old.png'},
+      {...file, 'name': 'invalid.txt', 'resumed': 4500, 'attempt': -1},
+    ];
+    final session = backend.session();
+    await session.enable('Desk', '');
+    await _show(tester, session);
+    expect(find.text('Tablet · Direct · Attempt 3'), findsOneWidget);
+    expect(find.text('Complete'), findsNWidgets(4));
+    expect(find.text('0 B'), findsOneWidget);
+    expect(find.text('File verified. No new data needed on this attempt.'), findsOneWidget);
+    expect(find.textContaining('verified and reused'), findsNothing);
+    expect(find.textContaining('/s'), findsNothing);
+    expect(find.textContaining(' left'), findsNothing);
+    session.dispose();
+  });
+
+  testWidgets('time remaining follows the current file and disappears if the rate stalls', (tester) async {
+    final session = backend.session();
+    await session.enable('Desk', '');
+    await _show(tester, session);
+    for (final (bytes, time) in [(2001, '3 s'), (60000, '1 min'), (3600000, '1 h'), (3720000, '1 h 2 min'), (172800000, '2 d')]) {
+      backend.status['transfers'] = [
+        {..._activeTransfer, 'total': 2000 + bytes, 'bytes_per_second': 1000},
+      ];
+      await session.refresh();
+      await tester.pump();
+      expect(find.text('About $time left'), findsOneWidget);
+    }
+    backend.status['transfers'] = [
+      {..._activeTransfer, 'bytes_per_second': 0},
+    ];
+    await session.refresh();
+    await tester.pump();
+    expect(find.textContaining(' left'), findsNothing);
+    expect(find.text('0 B/s'), findsNothing);
+    session.dispose();
+  });
+
   testWidgets('an invitation survives closing its dialog and can be revoked explicitly', (tester) async {
     final session = backend.session();
     await session.enable('Desk', '');
