@@ -6,6 +6,7 @@
 //! The receiver acknowledges each file only after durable, no-clobber publication.
 //! Retrying the same batch safely skips files whose receipts still match on disk.
 
+mod checkpoints;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -119,20 +120,26 @@ where
     }
 }
 
-async fn hash_prefix(
-    file: &mut File,
-    mut remaining: u64,
-    buf: &mut [u8],
-) -> Result<blake3::Hasher> {
+async fn hash_prefix(file: &mut File, remaining: u64, buf: &mut [u8]) -> Result<blake3::Hasher> {
     file.rewind().await?;
     let mut hasher = blake3::Hasher::new();
+    advance_hash(file, &mut hasher, remaining, buf).await?;
+    Ok(hasher)
+}
+
+async fn advance_hash(
+    file: &mut (impl AsyncRead + Unpin),
+    hasher: &mut blake3::Hasher,
+    mut remaining: u64,
+    buf: &mut [u8],
+) -> Result<()> {
     while remaining > 0 {
         let n = remaining.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..n]).await?;
         hasher.update(&buf[..n]);
         remaining -= n as u64;
     }
-    Ok(hasher)
+    Ok(())
 }
 
 fn validate_count(count: usize) -> Result<()> {
@@ -233,9 +240,12 @@ where
         let size = file.metadata().await?.len();
         account(&mut total, size)?;
         progress(name, 0, size);
-        let digest = prepare(write, hash_prefix(&mut file, size, &mut buf))
-            .await?
-            .finalize();
+        let hashes = prepare(
+            write,
+            checkpoints::SourceHashes::scan(&mut file, size, &mut buf),
+        )
+        .await?;
+        let digest = hashes.digest;
         write_frame(
             write,
             Frame::Offer(Offer {
@@ -248,19 +258,8 @@ where
         let Frame::Resume { offset, prefix } = read_frame(read).await? else {
             bail!("expected resume frame");
         };
-        ensure!(offset <= size, "invalid resume offset");
         let prefix = blake3::Hash::from_hex(&prefix)?;
-        let local = if offset == size {
-            digest
-        } else {
-            prepare(write, hash_prefix(&mut file, offset, &mut buf))
-                .await?
-                .finalize()
-        };
-        let offset = if local == prefix { offset } else { 0 };
-        if offset == 0 {
-            file.rewind().await?;
-        }
+        let offset = prepare(write, hashes.resume(&mut file, offset, prefix, &mut buf)).await?;
         if offset < size
             && let Some(wait) = ready.take()
         {

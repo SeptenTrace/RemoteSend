@@ -117,6 +117,25 @@ async fn interruption_resumes_verified_blocks_only() {
 }
 
 #[tokio::test]
+async fn interrupted_files_beyond_a_checkpoint_still_require_a_matching_prefix() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("video.bin");
+    let cutoff = 5 * 1024 * 1024;
+    let bytes = vec![42; cutoff + BUFFER + 127];
+    fs::write(&path, &bytes).unwrap();
+    let files = [path];
+    let mut partial = bytes[..cutoff + 13].to_vec();
+    for (name, expected) in [("clean", cutoff as u64), ("damaged", 0)] {
+        let inbox = dir.path().join(name);
+        partial_upload(&inbox, "video.bin", &bytes, &partial).await;
+        let receipts = transfer(&files, &inbox).await;
+        assert_eq!(receipts[0].resumed, expected);
+        assert_eq!(fs::read(inbox.join("video.bin")).unwrap(), bytes);
+        partial[0] ^= 1;
+    }
+}
+
+#[tokio::test]
 async fn corrupt_body_is_never_published_and_stale_prefix_restarts() {
     let dir = tempdir().unwrap();
     let inbox = dir.path().join("inbox");
