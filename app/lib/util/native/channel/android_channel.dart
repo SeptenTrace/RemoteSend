@@ -69,6 +69,12 @@ Future<void> launchRemoteInboxFile({required String name, required bool share}) 
   await _methodChannel.invokeMethod<void>('launchRemoteInboxFile', {'name': name, 'share': share});
 }
 
+/// Export a copy of one private inbox file without buffering its contents in Dart.
+/// A cancelled system picker returns false. Native errors are reported separately.
+Future<bool> saveRemoteInboxFile({required String name}) async {
+  return await _methodChannel.invokeMethod<bool>('saveRemoteInboxFile', {'name': name}) ?? false;
+}
+
 Future<void> openContentUri({
   required String uri,
 }) async {

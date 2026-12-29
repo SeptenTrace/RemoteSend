@@ -80,21 +80,27 @@ class RemoteTab extends StatelessWidget {
               ),
             if (state == null && !session.changing) ...[
               if (session.restoreOnLaunch) TextButton(onPressed: session.disable, child: Text(tr('Disable automatic startup', '关闭自动启动'))),
-              _Setup(session: session),
               TextButton.icon(
                 icon: const Icon(Icons.folder_open),
                 label: Text(tr('Open inbox offline', '离线查看收件箱')),
                 onPressed: () async {
                   try {
                     final inbox = await session.inboxPath();
-                    if (context.mounted) await showInbox(context, inbox);
+                    if (context.mounted) await showInbox(context, inbox, changes: session.inboxRevision);
                   } catch (_) {
                     if (context.mounted) context.showSnackBar(context.trRemote('Inbox unavailable.', '收件箱不可用。'));
                   }
                 },
               ),
+              _Setup(session: session),
             ] else if (state != null) ...[
               for (final request in state.pending) _ReceivePrompt(key: ValueKey(request.id), request: request, session: session, state: state),
+              OutlinedButton.icon(
+                onPressed: () => showInbox(context, state.inbox, changes: session.inboxRevision),
+                icon: const Icon(Icons.folder_open),
+                label: Text(tr('Inbox', '收件箱')),
+              ),
+              const SizedBox(height: 12),
               Card.filled(
                 margin: EdgeInsets.zero,
                 child: Padding(
@@ -158,16 +164,7 @@ class RemoteTab extends StatelessWidget {
                 ),
               for (final peer in state.peers) _PeerTile(key: ValueKey(peer.id), session: session, peer: peer),
               const SizedBox(height: 14),
-              Row(
-                children: [
-                  Expanded(child: Text(tr('Transfers', '传输记录'), style: Theme.of(context).textTheme.titleMedium)),
-                  TextButton.icon(
-                    onPressed: () => showInbox(context, state.inbox),
-                    icon: const Icon(Icons.folder_open),
-                    label: Text(tr('Inbox', '收件箱')),
-                  ),
-                ],
-              ),
+              Text(tr('Transfers', '传输记录'), style: Theme.of(context).textTheme.titleMedium),
               if (state.transfers.isEmpty) Text(tr('No transfers this session.', '本次启动后暂无传输。')),
               for (final transfer in state.transfers) _TransferTile(state: state, session: session, transfer: transfer),
             ],
@@ -588,7 +585,6 @@ class _TransferTile extends StatelessWidget {
                   onPressed: () => _cancel(context),
                   icon: const Icon(Icons.stop_circle_outlined),
                 ),
-              if (incoming && complete && Theme.of(context).platform == TargetPlatform.android) ShareReceivedFile(inbox: state.inbox, name: name),
               if (incoming && complete)
                 IconButton(
                   tooltip: tr('Open file', '打开文件'),
@@ -602,6 +598,7 @@ class _TransferTile extends StatelessWidget {
             style: Theme.of(context).textTheme.bodySmall,
           ),
           if (!active || name.isNotEmpty) Text(details.join(' · ')),
+          if (incoming && complete && Theme.of(context).platform == TargetPlatform.android) AndroidReceivedActions(inbox: state.inbox, name: name),
           if (active) LinearProgressIndicator(value: total > 0 ? (done / total).clamp(0.0, 1.0) : null, semanticsLabel: title),
           if (rawError != null && !cancelled) Text(_failure(context, rawError), style: TextStyle(color: Theme.of(context).colorScheme.error)),
         ],

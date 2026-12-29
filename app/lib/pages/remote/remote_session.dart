@@ -107,6 +107,7 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
   bool changing = false;
   bool _hadRelay = false;
   bool restoreOnLaunch = false;
+  bool _restartAllowed = false;
   bool get relayLost => _hadRelay && status?.relayConnected == false;
   Future<String> inboxPath() async => (await _getPaths()).inbox;
   String? error;
@@ -117,12 +118,17 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
   int _sequence = 0;
   final _sending = <String>{};
   final void Function(String sender)? onNewRequest;
+  final void Function(String inbox)? onReceived;
+  // Never rescan a large inbox on every status or progress update.
+  final inboxRevision = ValueNotifier(0);
   Set<String> _announced = {};
+  Set<(String, String)> _received = {};
 
   RemoteSession({
     Future<RemoteMap> Function(RemoteMap) command = remoteCommand,
     Future<RemotePaths> Function() getPaths = _paths,
     this.onNewRequest,
+    this.onReceived,
   }) : _command = command,
        _getPaths = getPaths {
     WidgetsBinding.instance.addObserver(this);
@@ -137,6 +143,17 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
     final fresh = requests.where((request) => !_announced.contains(request.id)).firstOrNull;
     _announced = {for (final request in requests) request.id};
     if (fresh != null) onNewRequest?.call(status!.peerName(fresh.peer));
+    // The node keeps a bounded list of recent transfers. Announce a batch only
+    // once and never treat a sender's unverified approval preview as a file.
+    final completed = {
+      for (final file in status?.transfers ?? const <RemoteMap>[])
+        if (file['direction'] == 'receive' && file['state'] == 'complete') (file['peer'] as String, file['name'] as String),
+    };
+    if (completed.any((file) => !_received.contains(file))) {
+      inboxRevision.value++;
+      onReceived?.call(status!.inbox);
+    }
+    _received = completed;
     notifyListeners();
   }
 
@@ -148,7 +165,8 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
       name = prefs.getString(_nameKey) ?? alias;
       relay = prefs.getString(_relayKey) ?? '';
       restoreOnLaunch = prefs.getBool(_enabledKey) == true;
-      if (restoreOnLaunch && !_disposed) {
+      _restartAllowed = restoreOnLaunch;
+      if (_restartAllowed && !_disposed) {
         await _start();
       }
     } catch (e) {
@@ -162,16 +180,19 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> enable(String deviceName, String relayUrl) async {
     if (changing || status != null || _disposed) return;
     changing = true;
+    _restartAllowed = false;
     name = deviceName.trim();
     relay = relayUrl.trim();
     _publish();
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_nameKey, name);
-      await prefs.setString(_relayKey, relay);
+      if (!await prefs.setString(_nameKey, name) || !await prefs.setString(_relayKey, relay)) {
+        throw StateError('Unable to remember remote transfer settings');
+      }
       await _start();
       if (_disposed) return;
       restoreOnLaunch = await prefs.setBool(_enabledKey, true);
+      _restartAllowed = restoreOnLaunch;
       if (!restoreOnLaunch) throw StateError('Unable to remember startup preference');
     } catch (e) {
       error = e.toString();
@@ -193,6 +214,8 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> disable() async {
     if (changing || _disposed) return;
+    // An explicit stop always wins, even if persisting that preference fails.
+    _restartAllowed = false;
     _epoch++;
     _timer?.cancel();
     changing = true;
@@ -219,8 +242,24 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
     _timer = Timer(Duration(milliseconds: busy ? 700 : 2500), refresh);
   }
 
+  // Storage may have been unavailable during startup, or the native receiver
+  // may have gone away while the app was suspended. Retry only after opt-in.
+  Future<void> _recover() async {
+    if (!_restartAllowed || _paused || changing || _disposed || status != null) return;
+    changing = true;
+    try {
+      await _start();
+    } catch (e) {
+      error = e.toString();
+    } finally {
+      changing = false;
+      _publish();
+    }
+  }
+
   Future<void> refresh() async {
-    if (_disposed || changing || status == null) return;
+    if (_disposed || changing) return;
+    if (status == null) return _recover();
     final epoch = _epoch;
     final sequence = ++_sequence;
     bool current() => !_disposed && epoch == _epoch && sequence == _sequence;
@@ -228,9 +267,14 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
     try {
       final result = await _command({'op': 'status'});
       if (!current()) return;
-      status = result['running'] == false ? null : RemoteStatus(result);
-      if (status?.relayConnected == true) _hadRelay = true;
       error = null;
+      if (result['running'] == false) {
+        status = null;
+        await _recover();
+      } else {
+        status = RemoteStatus(result);
+        if (status!.relayConnected) _hadRelay = true;
+      }
     } catch (e) {
       if (current()) error = e.toString();
     } finally {
@@ -271,6 +315,7 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
   void dispose() {
     _disposed = true;
     _timer?.cancel();
+    inboxRevision.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }

@@ -8,6 +8,7 @@ import 'package:localsend_app/config/theme.dart';
 import 'package:localsend_app/gen/strings.g.dart';
 import 'package:localsend_app/pages/home_page_controller.dart';
 import 'package:localsend_app/pages/remote/remote_dialogs.dart';
+import 'package:localsend_app/pages/remote/remote_inbox.dart';
 import 'package:localsend_app/pages/remote/remote_session.dart';
 import 'package:localsend_app/pages/remote/remote_tab.dart';
 import 'package:localsend_app/pages/tabs/receive_tab.dart';
@@ -66,7 +67,22 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with Refena {
   bool _dragAndDropIndicator = false;
-  late final _remote = RemoteSession(onNewRequest: _notifyRemote);
+  late final _remote = RemoteSession(onNewRequest: _notifyRemote, onReceived: _notifyReceived);
+
+  void _notifyReceived(String inbox) {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true || _remote.status?.pending.isNotEmpty == true) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(context.trRemote('Files received in RemoteSend', '跨网文件已收到')),
+        action: SnackBarAction(
+          label: context.trRemote('Inbox', '收件箱'),
+          onPressed: () {
+            if (mounted) unawaited(showInbox(context, inbox, changes: _remote.inboxRevision));
+          },
+        ),
+      ),
+    );
+  }
 
   void _notifyRemote(String sender) {
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;

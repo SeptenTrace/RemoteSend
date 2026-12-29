@@ -121,6 +121,101 @@ void main() {
     disabled.dispose();
   });
 
+  testWidgets('an opted-in receiver recovers on resume without changing the profile or relay', (tester) async {
+    final initial = backend.session();
+    await initial.enable('Desk', 'off');
+    initial.dispose();
+    var attempts = 0;
+    final restarted = RemoteSession(
+      command: backend.call,
+      getPaths: () async {
+        if (++attempts == 1) throw const FileSystemException('Temporarily unavailable');
+        return (home: '/identity', inbox: '/inbox');
+      },
+    );
+    await restarted.restore('Another name');
+    expect(restarted.status, isNull);
+    expect(restarted.error, isNotNull);
+    restarted.didChangeAppLifecycleState(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 12));
+    expect(attempts, 1);
+    restarted.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(backend.calls.last, backend.calls.first);
+    expect(restarted.status!.peers.single.id, 'abc123');
+    expect(restarted.error, isNull);
+
+    backend.pendingPoll = Completer<RemoteMap>()..complete({'running': false});
+    await restarted.refresh();
+    expect(backend.calls.last, backend.calls.first);
+    expect(attempts, 3);
+    await restarted.disable();
+    restarted.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump(const Duration(seconds: 5));
+    expect(attempts, 3);
+    expect(restarted.status, isNull);
+    expect(backend.calls.last['op'], 'stop');
+    restarted.dispose();
+  });
+
+  testWidgets('only completed incoming batches cause a single inbox notice', (tester) async {
+    final notices = <String>[];
+    final session = RemoteSession(command: backend.call, getPaths: () async => (home: '/identity', inbox: '/inbox'), onReceived: notices.add);
+    await session.enable('Desk', '');
+    const incoming = {'peer': 'abc123', 'name': 'sample.txt', 'state': 'complete', 'direction': 'receive'};
+    backend.status['transfers'] = [
+      {...incoming, 'state': 'failed'},
+      {...incoming, 'state': 'active'},
+      {...incoming, 'direction': 'send'},
+    ];
+    await session.refresh();
+    expect(notices, isEmpty);
+    backend.status['transfers'] = [
+      incoming,
+      {...incoming, 'name': 'batch.jpg'},
+    ];
+    await session.refresh();
+    await session.refresh();
+    expect(notices, ['/inbox']);
+    backend.status['transfers'] = [
+      {...incoming, 'name': 'video.mp4'},
+      incoming,
+    ];
+    await session.refresh();
+    expect(notices, ['/inbox', '/inbox']);
+    expect(session.inboxRevision.value, 2);
+    session.dispose();
+  });
+
+  testWidgets('Android inbox stays reachable offline and only finished incoming files offer a copy', (tester) async {
+    final session = backend.session();
+    await session.restore('Desk');
+    await _show(tester, session);
+    expect(find.text('Open inbox offline').hitTestable(), findsOneWidget);
+    const incoming = {
+      'peer': 'abc123',
+      'name': 'photo.jpg',
+      'direction': 'receive',
+      'state': 'complete',
+      'route': 'relay',
+      'done': 1024,
+      'total': 1024,
+    };
+    backend.status['transfers'] = [
+      incoming,
+      {...incoming, 'direction': 'send', 'name': 'desktop.jpg'},
+      {...incoming, 'state': 'failed', 'name': 'failed.mov'},
+    ];
+    await session.enable('Desk', '');
+    await tester.pumpAndSettle();
+    expect(find.text('Inbox').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('Open file'), findsOneWidget);
+    expect(find.text('Save a copy'), findsOneWidget);
+    expect(find.text('Share'), findsOneWidget);
+    expect(tester.widget<AndroidReceivedActions>(find.byType(AndroidReceivedActions)).name, 'photo.jpg');
+    session.dispose();
+  });
+
   testWidgets('a delayed status result cannot re-enable a stopped receiver', (tester) async {
     final session = backend.session();
     await session.enable('Desk', '');
