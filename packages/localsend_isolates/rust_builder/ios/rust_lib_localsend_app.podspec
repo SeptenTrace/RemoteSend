@@ -20,7 +20,11 @@ A new Flutter FFI plugin project.
   s.source           = { :path => '.' }
   s.source_files = 'Classes/**/*'
   s.dependency 'Flutter'
-  s.platform = :ios, '11.0'
+  s.platform = :ios, '13.0'
+  # The Rust static library uses Apple's path monitor and DNS resolver.
+  # Cargo's native link directives do not propagate through -force_load.
+  s.frameworks = 'SystemConfiguration', 'Network'
+  s.libraries = 'resolv'
 
   # Flutter.framework does not contain a i386 slice.
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES', 'EXCLUDED_ARCHS[sdk=iphonesimulator*]' => 'i386' }
