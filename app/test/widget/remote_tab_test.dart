@@ -173,6 +173,8 @@ void main() {
     expect(backend.calls.first['relay'], 'off');
     expect(find.text('Direct connections only'), findsOneWidget);
     expect(find.textContaining('Relay disconnected'), findsNothing);
+    await _tap(tester, find.text('Invite'));
+    expect(find.textContaining('rate limited'), findsNothing);
     session.dispose();
   });
 
@@ -225,6 +227,7 @@ void main() {
     await session.enable('Desk', '');
     await _show(tester, session);
     await _tap(tester, find.text('Invite'));
+    expect(find.textContaining('rate limited'), findsOneWidget);
     await _tap(tester, find.text('Create invitation'));
     expect(backend.last('invite'), {'op': 'invite', 'auto_accept': false});
     expect(find.text('Copy invitation'), findsOneWidget);
@@ -283,6 +286,7 @@ void main() {
     final session = backend.session();
     await session.enable('Desk', '');
     await _show(tester, session, chinese: true);
+    expect(find.text('对方未提供文件详情。'), findsOneWidget);
     expect(find.text('在线 · 直连'), findsOneWidget);
     expect(find.text('在线 · 加密中继'), findsNothing);
     expect(find.text('Tablet · 直连'), findsOneWidget);
@@ -296,6 +300,50 @@ void main() {
     expect(backend.last('cancel'), {'op': 'cancel', 'peer': 'abc123'});
     expect(find.text('片段.mp4'), findsNothing);
     expect(tester.takeException(), isNull);
+    session.dispose();
+  });
+
+  testWidgets('manual consent shows the sender summary and sends only the opaque request ID', (tester) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    backend.status['pending'] = [
+      {'id': 'batch', 'peer': 'abc123', 'count': 3, 'bytes': 6123456789, 'first': '夜空 01.mov'},
+    ];
+    final session = backend.session();
+    await session.enable('Desk', '');
+    await _show(tester, session, chinese: true);
+    expect(find.text('对方提供的文件信息'), findsOneWidget);
+    expect(find.text('3 个文件 · 6.1 GB (6,123,456,789 B)'), findsOneWidget);
+    expect(find.text('首个文件'), findsOneWidget);
+    expect(find.text('夜空 01.mov'), findsOneWidget);
+    expect(find.byTooltip('打开文件'), findsNothing);
+    expect(find.byTooltip('分享文件'), findsNothing);
+    await _tap(tester, find.text('拒绝'));
+    expect(backend.last('decide'), {'op': 'decide', 'id': 'batch', 'accept': false});
+    expect(tester.takeException(), isNull);
+    session.dispose();
+  });
+
+  testWidgets('a hostile preview stays inert, preserves the extension and cannot spoof a second line', (tester) async {
+    final first = '../abc\\test\n\u202e${'x' * 125}.exe';
+    backend.status['pending'] = [
+      {'id': 'untrusted', 'peer': 'abc123', 'count': 1, 'bytes': 0, 'first': first},
+    ];
+    final session = backend.session();
+    await session.enable('Desk', 'https://relay.example');
+    await _show(tester, session);
+    expect(find.text('1 file · 0 B'), findsOneWidget);
+    final preview = session.status!.pending.single.preview!;
+    expect(preview, endsWith('.exe'));
+    expect(preview, isNot(contains(RegExp(r'[/\\\n\u202e]'))));
+    expect(preview.runes.length, lessThanOrEqualTo(121));
+    expect(find.text(preview), findsOneWidget);
+    expect(find.text(first), findsNothing);
+    expect(find.byTooltip('Open file'), findsNothing);
+    await _tap(tester, find.text('Invite'));
+    expect(find.textContaining('rate limited'), findsNothing);
     session.dispose();
   });
 

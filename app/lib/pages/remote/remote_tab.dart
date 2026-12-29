@@ -1,6 +1,7 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:intl/intl.dart' show NumberFormat;
 import 'package:localsend_app/pages/remote/remote_dialogs.dart';
 import 'package:localsend_app/pages/remote/remote_inbox.dart';
 import 'package:localsend_app/pages/remote/remote_session.dart';
@@ -93,7 +94,7 @@ class RemoteTab extends StatelessWidget {
                 },
               ),
             ] else if (state != null) ...[
-              for (final request in state.pending) _ReceivePrompt(request: request, session: session, state: state),
+              for (final request in state.pending) _ReceivePrompt(key: ValueKey(request.id), request: request, session: session, state: state),
               Card.filled(
                 margin: EdgeInsets.zero,
                 child: Padding(
@@ -432,24 +433,47 @@ class _PeerTileState extends State<_PeerTile> {
   }
 }
 
-class _ReceivePrompt extends StatelessWidget {
+class _ReceivePrompt extends StatefulWidget {
   final ReceiveRequest request;
   final RemoteSession session;
   final RemoteStatus state;
-  const _ReceivePrompt({required this.request, required this.session, required this.state});
+  const _ReceivePrompt({required this.request, required this.session, required this.state, super.key});
+
+  @override
+  State<_ReceivePrompt> createState() => _ReceivePromptState();
+}
+
+class _ReceivePromptState extends State<_ReceivePrompt> {
+  bool _responding = false;
+
+  Future<void> _decide(bool accept) async {
+    if (_responding) return;
+    setState(() => _responding = true);
+    try {
+      await widget.session.run({'op': 'decide', 'id': widget.request.id, 'accept': accept});
+    } catch (e) {
+      if (mounted) {
+        setState(() => _responding = false);
+        context.showSnackBar(_failure(context, e.toString()));
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final tr = context.trRemote;
-    final name = state.peerName(request.peer);
-    Future<void> decide(bool accept) async {
-      try {
-        await session.run({'op': 'decide', 'id': request.id, 'accept': accept});
-      } catch (e) {
-        if (context.mounted) context.showSnackBar(_failure(context, e.toString()));
-      }
-    }
-
+    final request = widget.request;
+    final name = widget.state.peerName(request.peer);
+    final count = request.count;
+    final bytes = request.bytes;
+    final summary = [
+      if (count != null) tr(count == 1 ? '1 file' : '$count files', '$count 个文件'),
+      if (bytes != null)
+        if (bytes < 1000)
+          bytes.asReadableFileSize
+        else
+          '${bytes.asReadableFileSize} (${NumberFormat.decimalPattern(Localizations.localeOf(context).languageCode).format(bytes)} B)',
+    ];
     return Card(
       color: Theme.of(context).colorScheme.secondaryContainer,
       child: Padding(
@@ -457,13 +481,25 @@ class _ReceivePrompt extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(tr('Receive a batch of files from $name?', '接收来自 $name 的一批文件？'), style: Theme.of(context).textTheme.titleMedium),
-            Text(shortId(request.peer)),
+            Text(tr('Receive files from $name?', '接收来自 $name 的文件？'), style: Theme.of(context).textTheme.titleMedium),
+            Text(shortId(request.peer), style: Theme.of(context).textTheme.bodySmall),
+            const SizedBox(height: 10),
+            if (summary.isEmpty && request.preview == null)
+              Text(tr('The sender provided no file details.', '对方未提供文件详情。'))
+            else ...[
+              Text(tr('Reported by sender', '对方提供的文件信息'), style: Theme.of(context).textTheme.labelMedium),
+              if (summary.isNotEmpty) Text(summary.join(' · ')),
+              if (request.preview != null) ...[
+                Text(tr('First file', '首个文件'), style: Theme.of(context).textTheme.labelMedium),
+                Text(request.preview!, textDirection: TextDirection.ltr),
+              ],
+            ],
+            const SizedBox(height: 8),
             Wrap(
               spacing: 8,
               children: [
-                TextButton(onPressed: () => decide(false), child: Text(tr('Decline', '拒绝'))),
-                FilledButton(onPressed: () => decide(true), child: Text(tr('Accept once', '仅本次接收'))),
+                TextButton(onPressed: _responding ? null : () => _decide(false), child: Text(tr('Decline', '拒绝'))),
+                FilledButton(onPressed: _responding ? null : () => _decide(true), child: Text(tr('Accept once', '仅本次接收'))),
               ],
             ),
           ],

@@ -163,6 +163,13 @@ class _PairDialogState extends State<PairDialog> {
                         )
                       : tr('Only paste an invitation from a device you trust.', '请仅粘贴可信设备生成的邀请。'),
                 ),
+                if (widget.session.relay.isEmpty || widget.session.relay == 'auto') ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    tr('Iroh’s public relays are rate limited and intended for development and testing.', 'Iroh 公共中继仅供开发测试，转发流量有限速。'),
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ],
                 if (!create) ...[
                   const SizedBox(height: 16),
                   TextField(

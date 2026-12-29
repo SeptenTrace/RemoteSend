@@ -11,7 +11,31 @@ import 'package:shared_preferences/shared_preferences.dart';
 typedef RemoteMap = Map<String, dynamic>;
 typedef RemotePaths = ({String home, String inbox});
 typedef RemotePeer = ({String id, String name, bool autoAccept, bool online, String route});
-typedef ReceiveRequest = ({String id, String peer});
+typedef ReceiveRequest = ({String id, String peer, int? count, int? bytes, String? preview});
+
+// This is unverified sender metadata for display only. Never derive an inbox path from it.
+final _unsafePreview = RegExp(r'[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff/\\]');
+
+String? _preview(Object? raw) {
+  if (raw is! String || raw.trim().isEmpty) return null;
+  final text = raw.replaceAll(_unsafePreview, '�');
+  final runes = text.runes.toList(growable: false);
+  if (runes.length <= 120) return text;
+  // Keep the extension visible even for a deliberately long, misleading name.
+  return '${String.fromCharCodes(runes, 0, 88)}…${String.fromCharCodes(runes, runes.length - 32)}';
+}
+
+ReceiveRequest _request(RemoteMap data) {
+  final count = data['count'];
+  final bytes = data['bytes'];
+  return (
+    id: data['id'] as String,
+    peer: data['peer'] as String,
+    count: count is int && count > 0 ? count : null,
+    bytes: bytes is int && bytes >= 0 && (bytes > 0 || (count is int && count > 0)) ? bytes : null,
+    preview: _preview(data['first']),
+  );
+}
 
 class RemoteStatus {
   final String id;
@@ -39,7 +63,7 @@ class RemoteStatus {
             route: p['route'] as String? ?? 'unknown',
           ),
       ],
-      pending = [for (final r in status['pending'] as List? ?? const []) (id: r['id'] as String, peer: r['peer'] as String)],
+      pending = [for (final r in status['pending'] as List? ?? const []) _request(r as RemoteMap)],
       transfers = (status['transfers'] as List? ?? const []).cast<RemoteMap>();
 
   String peerName(String id) => peers.where((p) => p.id == id).firstOrNull?.name ?? shortId(id);
