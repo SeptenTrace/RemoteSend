@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 use store::{Announcement, DeviceStore, Observation};
 use tokio::sync::{mpsc, oneshot};
@@ -144,12 +144,27 @@ struct DiscoveryState {
     /// running for, see [`dial_back`].
     dialing_back: std::sync::Mutex<HashSet<(String, DeviceChannel)>>,
 
-    /// Number of confirmations in this run, on which
-    /// [`DiscoveryHandle::discover_staged`] decides whether to escalate.
+    /// Set only when a second app can answer on this machine. A co-installed
+    /// app does not prove that announcements can reach the rest of the LAN.
+    local_addresses: OnceLock<HashSet<IpAddr>>,
+
+    /// Number of confirmations that show the cheap discovery stages work.
     confirmations: AtomicU64,
 }
 
 impl DiscoveryState {
+    fn is_coinstalled(&self, device: &DiscoveredDevice) -> bool {
+        let (Some(local), Some(channel)) = (self.local_addresses.get(), device.http()) else {
+            return false;
+        };
+        // Link-local IPv6 addresses carry a scope, e.g. fe80::1%3.
+        let host = channel.host.split('%').next().unwrap_or_default();
+        host.parse::<IpAddr>().is_ok_and(|ip| {
+            let ip = ip.to_canonical();
+            ip.is_loopback() || local.contains(&ip)
+        })
+    }
+
     fn register_dto(&self) -> RegisterDtoV2 {
         RegisterDtoV2 {
             alias: self.device.alias.clone(),
@@ -217,7 +232,7 @@ impl DiscoveryState {
         observation: Observation,
         announcement: Option<Announcement>,
     ) -> (bool, StatefulDevice) {
-        if !matches!(observation, Observation::Failed(_)) {
+        if !matches!(observation, Observation::Failed(_)) && !self.is_coinstalled(&device) {
             self.confirmations.fetch_add(1, Ordering::Relaxed);
         }
         let (event, merged) =
@@ -263,7 +278,16 @@ impl DiscoveryHandle {
     /// Opt in to probing a second HTTP port for peers using the upstream
     /// default. A distinct multicast port alone never expands a subnet scan.
     pub fn with_shared_http_port(mut self, port: u16) -> Self {
-        self.shared_http_port = Some(port);
+        self.shared_http_port = (port != self.state.device.port).then_some(port);
+        if self.shared_http_port.is_some() {
+            self.state.local_addresses.get_or_init(|| {
+                if_addrs::get_if_addrs()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|interface| interface.ip().to_canonical())
+                    .collect()
+            });
+        }
         self
     }
 
@@ -348,8 +372,8 @@ impl DiscoveryHandle {
     /// addresses `interface_ips`, for networks that do not carry multicast.
     ///
     /// The fallback only runs when nothing was confirmed until `grace` after
-    /// the known channels have been probed: any confirmation — a new device
-    /// or a known one — proves that the cheap stages work on this network.
+    /// the known channels have been probed. In split-port mode a confirmation
+    /// from another app on this host alone does not suppress the subnet scan.
     ///
     /// The found devices are put into the store (and emitted) as they answer;
     /// returns once every stage has finished, including the whole
@@ -385,7 +409,8 @@ impl DiscoveryHandle {
     /// Scans the `/24` subnet of the local interface address `interface_ip`
     /// by sending every other host a register request. A configured shared
     /// HTTP port is only checked when scanning for our own server port.
-    /// Explicit scans of other ports remain single-port.
+    /// Explicit scans of other ports remain single-port. Skip this interface
+    /// on the primary port, but allow a co-installed app on the shared port.
     ///
     /// At most one scan runs per interface: a call for an address that is
     /// still being scanned returns an empty list immediately.
@@ -414,9 +439,10 @@ impl DiscoveryHandle {
         let found = futures_util::stream::iter(
             (0..=255u8)
                 .map(|host| Ipv4Addr::new(base[0], base[1], base[2], host))
-                .filter(|ip| *ip != interface_ip)
                 .flat_map(|ip| {
-                    std::iter::once(port)
+                    (ip != interface_ip)
+                        .then_some(port)
+                        .into_iter()
                         .chain(shared_port)
                         .map(move |port| (ip, port))
                 }),
@@ -593,6 +619,7 @@ pub async fn start(config: DiscoveryConfig, stop_rx: oneshot::Receiver<()>) -> D
         answering: AtomicBool::new(true),
         scanning: std::sync::Mutex::new(HashSet::new()),
         dialing_back: std::sync::Mutex::new(HashSet::new()),
+        local_addresses: OnceLock::new(),
         confirmations: AtomicU64::new(0),
     });
 

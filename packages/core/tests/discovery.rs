@@ -163,6 +163,46 @@ async fn start_instance_with_cert(
     server_port: u16,
     cert: localsend::crypto::cert::SelfSignedCert,
 ) -> Option<TestInstance> {
+    let instance = start_test_instance(
+        alias,
+        multicast_port,
+        server_port,
+        cert,
+        InterfaceFilter::default(),
+    )
+    .await;
+    instance
+        .handle
+        .multicast_error()
+        .is_none()
+        .then_some(instance)
+}
+
+// Exercise unicast fallback even on runners with no multicast interfaces.
+async fn start_unicast_scanner(server_port: u16, shared_port: u16) -> TestInstance {
+    let mut instance = start_test_instance(
+        "Scanner",
+        shared_port,
+        server_port,
+        generate_self_signed().unwrap(),
+        InterfaceFilter {
+            whitelist: Some(Vec::new()),
+            blacklist: None,
+        },
+    )
+    .await;
+    assert!(instance.handle.multicast_error().is_some());
+    instance.handle = instance.handle.with_shared_http_port(shared_port);
+    instance
+}
+
+async fn start_test_instance(
+    alias: &str,
+    multicast_port: u16,
+    server_port: u16,
+    cert: localsend::crypto::cert::SelfSignedCert,
+    interface_filter: InterfaceFilter,
+) -> TestInstance {
     let (event_tx, events) = mpsc::channel(32);
     let (stop_tx, stop_rx) = oneshot::channel();
 
@@ -171,7 +211,7 @@ async fn start_instance_with_cert(
             group: TEST_GROUP,
             group_v6: Some(TEST_GROUP_V6),
             port: multicast_port,
-            interface_filter: Default::default(),
+            interface_filter,
             device: MulticastDevice {
                 alias: alias.to_string(),
                 version: PROTOCOL_VERSION_V2.to_string(),
@@ -192,16 +232,12 @@ async fn start_instance_with_cert(
         stop_rx,
     )
     .await;
-    if handle.multicast_error().is_some() {
-        return None;
-    }
-
-    Some(TestInstance {
+    TestInstance {
         fingerprint: cert.fingerprint,
         handle,
         events,
         _stop_tx: stop_tx,
-    })
+    }
 }
 
 fn skip(reason: &str) {
@@ -294,13 +330,10 @@ async fn test_targeted_discovery_does_not_discover_itself() {
 async fn split_port_scan_discovers_legacy_and_separate_http_servers() {
     let (shared, _legacy_stop) = start_register_server("LocalSend", "legacy", None).await;
     let (http, _remote_stop) = start_register_server("RemoteSend", "remote", None).await;
-    let Some(instance) = start_instance("Scanner", shared, http).await else {
-        return skip("no network interface available for multicast");
-    };
+    let instance = start_unicast_scanner(http, shared).await;
 
     let found = instance
         .handle
-        .with_shared_http_port(shared)
         .scan_subnet(Ipv4Addr::new(127, 0, 0, 99), http, ProtocolType::Http)
         .await
         .expect("split-port scan failed");
@@ -310,6 +343,52 @@ async fn split_port_scan_discovers_legacy_and_separate_http_servers() {
                 && peer.device.channel.http().is_some_and(|c| c.port == port)
         }));
     }
+}
+
+#[tokio::test]
+async fn split_port_scan_probes_the_other_app_on_our_own_address() {
+    let (legacy, _legacy_stop) = start_register_server("LocalSend", "legacy", None).await;
+    let (http, _remote_stop) = start_register_server("RemoteSend", "remote", None).await;
+    let instance = start_unicast_scanner(http, legacy).await;
+    let found = instance
+        .handle
+        .scan_subnet(Ipv4Addr::LOCALHOST, http, ProtocolType::Http)
+        .await
+        .unwrap();
+    let local_ports: std::collections::HashSet<_> = found
+        .iter()
+        .flat_map(|peer| peer.channels.keys().filter_map(DeviceChannel::http))
+        .filter(|c| c.host == "127.0.0.1")
+        .map(|c| c.port)
+        .collect();
+    assert_eq!(local_ports, [legacy].into_iter().collect());
+}
+
+#[tokio::test]
+async fn split_port_staged_scan_does_not_stop_at_a_coinstalled_app() {
+    let (legacy, _legacy_stop) = start_register_server("LocalSend", "legacy", None).await;
+    let (http, _remote_stop) = start_register_server("RemoteSend", "remote", None).await;
+    let instance = start_unicast_scanner(http, legacy).await;
+    instance
+        .handle
+        .discover_staged(
+            vec![HttpChannel {
+                host: "127.0.0.1".into(),
+                port: legacy,
+                protocol: ProtocolType::Http,
+            }],
+            vec![Ipv4Addr::new(127, 0, 0, 99)],
+            http,
+            ProtocolType::Http,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert!(instance.handle.device_by_fingerprint("legacy").is_some());
+    assert!(
+        instance.handle.device_by_fingerprint("remote").is_some(),
+        "a reply from the same machine does not prove LAN multicast is working"
+    );
 }
 
 #[tokio::test]
