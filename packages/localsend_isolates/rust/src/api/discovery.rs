@@ -299,7 +299,8 @@ pub async fn start_discovery(
         },
         stop_rx,
     )
-    .await;
+    .await
+    .with_shared_http_port(multicast_port(port));
 
     let instance = Arc::new(DiscoveryInstance {
         handle,

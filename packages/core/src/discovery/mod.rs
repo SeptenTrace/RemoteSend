@@ -128,7 +128,6 @@ pub enum DiscoveryEvent {
 
 struct DiscoveryState {
     device: MulticastDevice,
-    multicast_port: u16,
     identity: DeviceIdentity,
     timeout: Duration,
     store: DeviceStore,
@@ -257,9 +256,17 @@ pub struct DiscoveryHandle {
     /// keeps working without it, see [`DiscoveryHandle::multicast_error`].
     multicast: Result<MulticastHandle, anyhow::Error>,
     state: Arc<DiscoveryState>,
+    shared_http_port: Option<u16>,
 }
 
 impl DiscoveryHandle {
+    /// Opt in to probing a second HTTP port for peers using the upstream
+    /// default. A distinct multicast port alone never expands a subnet scan.
+    pub fn with_shared_http_port(mut self, port: u16) -> Self {
+        self.shared_http_port = Some(port);
+        self
+    }
+
     /// Announces this device to the network, which makes every other LocalSend
     /// device on it register with this device over HTTP.
     ///
@@ -376,9 +383,9 @@ impl DiscoveryHandle {
     }
 
     /// Scans the `/24` subnet of the local interface address `interface_ip`
-    /// by sending every other host a register request. When our HTTP and UDP
-    /// ports differ, scans for our own HTTP port also check the shared port
-    /// for LocalSend peers. Explicit scans of other ports remain single-port.
+    /// by sending every other host a register request. A configured shared
+    /// HTTP port is only checked when scanning for our own server port.
+    /// Explicit scans of other ports remain single-port.
     ///
     /// At most one scan runs per interface: a call for an address that is
     /// still being scanned returns an empty list immediately.
@@ -400,8 +407,9 @@ impl DiscoveryHandle {
         let base = interface_ip.octets();
 
         let state = &self.state;
-        let shared_port = (port == state.device.port && port != state.multicast_port)
-            .then_some(state.multicast_port);
+        let shared_port = self
+            .shared_http_port
+            .filter(|extra| port == state.device.port && port != *extra);
         let client = &client;
         let found = futures_util::stream::iter(
             (0..=255u8)
@@ -578,7 +586,6 @@ pub async fn start(config: DiscoveryConfig, stop_rx: oneshot::Receiver<()>) -> D
 
     let state = Arc::new(DiscoveryState {
         device: config.device,
-        multicast_port: config.port,
         identity: config.identity,
         timeout: config.timeout,
         store: DeviceStore::new(),
@@ -619,7 +626,11 @@ pub async fn start(config: DiscoveryConfig, stop_rx: oneshot::Receiver<()>) -> D
         }
     });
 
-    DiscoveryHandle { multicast, state }
+    DiscoveryHandle {
+        multicast,
+        state,
+        shared_http_port: None,
+    }
 }
 
 /// Answers an announcement with a register request, as the protocol requires.

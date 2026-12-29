@@ -300,6 +300,7 @@ async fn split_port_scan_discovers_legacy_and_separate_http_servers() {
 
     let found = instance
         .handle
+        .with_shared_http_port(shared)
         .scan_subnet(Ipv4Addr::new(127, 0, 0, 99), http, ProtocolType::Http)
         .await
         .expect("split-port scan failed");
