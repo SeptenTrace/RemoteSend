@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:desktop_drop/desktop_drop.dart';
@@ -6,10 +7,13 @@ import 'package:localsend_app/config/init.dart';
 import 'package:localsend_app/config/theme.dart';
 import 'package:localsend_app/gen/strings.g.dart';
 import 'package:localsend_app/pages/home_page_controller.dart';
+import 'package:localsend_app/pages/remote/remote_session.dart';
+import 'package:localsend_app/pages/remote/remote_tab.dart';
 import 'package:localsend_app/pages/tabs/receive_tab.dart';
 import 'package:localsend_app/pages/tabs/send_tab.dart';
 import 'package:localsend_app/pages/tabs/settings_tab.dart';
 import 'package:localsend_app/provider/selection/selected_sending_files_provider.dart';
+import 'package:localsend_app/provider/settings_provider.dart';
 import 'package:localsend_app/provider/tv_provider.dart';
 import 'package:localsend_app/util/native/cross_file_converters.dart';
 import 'package:localsend_app/widget/responsive_builder.dart';
@@ -20,6 +24,7 @@ import 'package:refena_flutter/refena_flutter.dart';
 enum HomeTab {
   receive(Icons.wifi),
   send(Icons.send),
+  remote(Icons.public),
   settings(Icons.settings)
   ;
 
@@ -33,6 +38,8 @@ enum HomeTab {
         return t.receiveTab.title;
       case HomeTab.send:
         return t.sendTab.title;
+      case HomeTab.remote:
+        return LocaleSettings.currentLocale.languageCode == 'zh' ? '跨网' : 'Remote';
       case HomeTab.settings:
         return t.settingsTab.title;
     }
@@ -58,6 +65,25 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with Refena {
   bool _dragAndDropIndicator = false;
+  final _remote = RemoteSession();
+
+  @override
+  void dispose() {
+    _remote.dispose();
+    super.dispose();
+  }
+
+  Widget _navIcon(HomeTab tab, Widget icon) {
+    if (tab != HomeTab.remote) return icon;
+    return ListenableBuilder(
+      listenable: _remote,
+      child: icon,
+      builder: (context, child) {
+        final pending = _remote.status?.pending.length ?? 0;
+        return Badge.count(count: pending, isLabelVisible: pending > 0, child: child);
+      },
+    );
+  }
 
   @override
   void initState() {
@@ -65,6 +91,7 @@ class _HomePageState extends State<HomePage> with Refena {
 
     ensureRef((ref) async {
       ref.redux(homePageControllerProvider).dispatch(ChangeTabAction(widget.initialTab));
+      unawaited(_remote.restore(ref.read(settingsProvider).alias));
       await postInit(context, ref, widget.appStart);
     });
   }
@@ -123,7 +150,7 @@ class _HomePageState extends State<HomePage> with Refena {
                               children: [
                                 SizedBox(height: 20),
                                 Text(
-                                  'LocalSend',
+                                  'RemoteSend',
                                   style: TextStyle(fontSize: 32, fontWeight: FontWeight.bold),
                                   textAlign: TextAlign.center,
                                 ),
@@ -134,7 +161,7 @@ class _HomePageState extends State<HomePage> with Refena {
                       destinations: HomeTab.values.map((tab) {
                         return NavigationRailDestination(
                           // The initial tab, not the current one: the tab is only set after the first frame.
-                          icon: _RailIcon(icon: tab.icon, autofocus: tab == widget.initialTab),
+                          icon: _navIcon(tab, _RailIcon(icon: tab.icon, autofocus: tab == widget.initialTab)),
                           label: Text(tab.label),
                         );
                       }).toList(),
@@ -146,10 +173,11 @@ class _HomePageState extends State<HomePage> with Refena {
                     PageView(
                       controller: vm.controller,
                       physics: const NeverScrollableScrollPhysics(),
-                      children: const [
-                        ReceiveTab(),
-                        SendTab(),
-                        SettingsTab(),
+                      children: [
+                        const ReceiveTab(),
+                        const SendTab(),
+                        RemoteTab(session: _remote),
+                        const SettingsTab(),
                       ],
                     ),
                     if (_dragAndDropIndicator)
@@ -176,7 +204,7 @@ class _HomePageState extends State<HomePage> with Refena {
                     selectedIndex: vm.currentTab.index,
                     onDestinationSelected: (index) => vm.changeTab(HomeTab.values[index]),
                     destinations: HomeTab.values.map((tab) {
-                      return NavigationDestination(icon: Icon(tab.icon), label: tab.label);
+                      return NavigationDestination(icon: _navIcon(tab, Icon(tab.icon)), label: tab.label);
                     }).toList(),
                   )
                 : null,

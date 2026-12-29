@@ -1,0 +1,218 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/widgets.dart';
+import 'package:localsend_app/util/native/directories.dart';
+import 'package:localsend_isolates/remote.dart';
+import 'package:path/path.dart' as path;
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+typedef RemoteMap = Map<String, dynamic>;
+typedef RemotePaths = ({String home, String inbox});
+typedef RemotePeer = ({String id, String name, bool autoAccept, bool online, String route});
+typedef ReceiveRequest = ({Object id, String peer});
+
+class RemoteStatus {
+  final String id;
+  final String name;
+  final String inbox;
+  final List<RemotePeer> peers;
+  final List<ReceiveRequest> pending;
+  final List<RemoteMap> transfers;
+
+  RemoteStatus(RemoteMap status)
+    : id = status['id'] as String,
+      name = status['name'] as String,
+      inbox = status['inbox'] as String,
+      peers = [
+        for (final p in status['peers'] as List)
+          (
+            id: p['id'] as String,
+            name: p['name'] as String,
+            autoAccept: p['auto_accept'] == true,
+            online: p['online'] == true,
+            route: p['route'] as String? ?? 'unknown',
+          ),
+      ],
+      pending = [for (final r in status['pending'] as List? ?? const []) (id: r['id'] as Object, peer: r['peer'] as String)],
+      transfers = (status['transfers'] as List? ?? const []).cast<RemoteMap>();
+
+  String peerName(String id) => peers.where((p) => p.id == id).firstOrNull?.name ?? shortId(id);
+  bool get active => transfers.any((t) => t['state'] == 'active');
+}
+
+String shortId(String id) => id.length > 14 ? '${id.substring(0, 8)}…${id.substring(id.length - 4)}' : id;
+
+Future<RemotePaths> _paths() async {
+  final support = Platform.isMacOS
+      ? path.join(Platform.environment['HOME']!, 'Library', 'Application Support', 'RemoteSend')
+      : path.join((await getApplicationSupportDirectory()).path, 'remote');
+  // Private storage avoids Android scoped storage restrictions, including limitations on atomic renames.
+  final root = Platform.isAndroid ? (await getApplicationSupportDirectory()).path : await getDefaultDestinationDirectory();
+  return (home: support, inbox: path.join(root, 'RemoteSend'));
+}
+
+/// Lives above the lazy PageView, so a paired phone can receive while the LAN tab is visible.
+/// The native node, not the polling timer, owns all ongoing transfers.
+class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
+  static const _enabledKey = 'rs_remote_enabled';
+  static const _relayKey = 'rs_remote_relay';
+  static const _nameKey = 'rs_remote_name';
+
+  final Future<RemoteMap> Function(RemoteMap) _command;
+  final Future<RemotePaths> Function() _getPaths;
+  RemoteStatus? status;
+  String name = '';
+  String relay = '';
+  bool changing = false;
+  String? error;
+  Timer? _timer;
+  bool _disposed = false;
+  bool _paused = false;
+  int _epoch = 0;
+  int _sequence = 0;
+  final _sending = <String>{};
+
+  RemoteSession({Future<RemoteMap> Function(RemoteMap) command = remoteCommand, Future<RemotePaths> Function() getPaths = _paths})
+    : _command = command,
+      _getPaths = getPaths {
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  bool sending(String id) => _sending.contains(id);
+  bool get busy => _sending.isNotEmpty || status?.active == true;
+
+  void _publish() {
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> restore(String alias) async {
+    if (changing || _disposed) return;
+    changing = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      name = prefs.getString(_nameKey) ?? alias;
+      relay = prefs.getString(_relayKey) ?? '';
+      if (prefs.getBool(_enabledKey) == true && !_disposed) {
+        await _start();
+      }
+    } catch (e) {
+      error = e.toString();
+    } finally {
+      changing = false;
+      _publish();
+    }
+  }
+
+  Future<void> enable(String deviceName, String relayUrl) async {
+    if (changing || status != null || _disposed) return;
+    changing = true;
+    name = deviceName.trim();
+    relay = relayUrl.trim();
+    _publish();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_nameKey, name);
+      await prefs.setString(_relayKey, relay);
+      await _start();
+      if (!await prefs.setBool(_enabledKey, true)) throw StateError('Unable to remember startup preference');
+    } catch (e) {
+      error = e.toString();
+    } finally {
+      changing = false;
+      _publish();
+    }
+  }
+
+  Future<void> _start() async {
+    final paths = await _getPaths();
+    if (_disposed) return;
+    final result = await _command({'op': 'start', 'name': name, 'home': paths.home, 'inbox': paths.inbox, if (relay.isNotEmpty) 'relay': relay});
+    status = RemoteStatus(result);
+    error = null;
+    _schedule();
+  }
+
+  Future<void> disable() async {
+    if (changing || _disposed) return;
+    _epoch++;
+    _timer?.cancel();
+    changing = true;
+    _publish();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = await prefs.setBool(_enabledKey, false);
+      await _command({'op': 'stop'});
+      status = null;
+      error = saved ? null : 'Unable to remember startup preference';
+    } catch (e) {
+      error = e.toString();
+      _schedule();
+    } finally {
+      changing = false;
+      _publish();
+    }
+  }
+
+  void _schedule() {
+    _timer?.cancel();
+    if (_disposed || _paused || status == null) return;
+    _timer = Timer(Duration(milliseconds: busy ? 700 : 2500), refresh);
+  }
+
+  Future<void> refresh() async {
+    if (_disposed || changing || status == null) return;
+    final epoch = _epoch;
+    final sequence = ++_sequence;
+    bool current() => !_disposed && epoch == _epoch && sequence == _sequence;
+    _timer?.cancel();
+    try {
+      final result = await _command({'op': 'status'});
+      if (!current()) return;
+      status = result['running'] == false ? null : RemoteStatus(result);
+      error = null;
+    } catch (e) {
+      if (current()) error = e.toString();
+    } finally {
+      if (current()) {
+        _publish();
+        _schedule();
+      }
+    }
+  }
+
+  Future<RemoteMap> run(RemoteMap request) async {
+    if (status == null || changing || _disposed) throw StateError('RemoteSend is stopped');
+    final sending = request['op'] == 'send' ? request['peer'] as String : null;
+    if (sending != null) {
+      if (!_sending.add(sending)) throw StateError('Already sending');
+      _publish();
+      _schedule();
+    }
+    try {
+      return await _command(request);
+    } finally {
+      if (sending != null) _sending.remove(sending);
+      await refresh();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _paused = state == AppLifecycleState.paused || state == AppLifecycleState.detached || state == AppLifecycleState.hidden;
+    if (_paused) {
+      _timer?.cancel();
+    } else if (state == AppLifecycleState.resumed) {
+      unawaited(refresh());
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+}

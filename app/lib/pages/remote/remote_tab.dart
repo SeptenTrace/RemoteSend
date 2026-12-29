@@ -1,0 +1,465 @@
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:localsend_app/pages/remote/remote_dialogs.dart';
+import 'package:localsend_app/pages/remote/remote_inbox.dart';
+import 'package:localsend_app/pages/remote/remote_session.dart';
+import 'package:localsend_app/util/ui/snackbar.dart';
+import 'package:localsend_app/widget/responsive_list_view.dart';
+import 'package:localsend_isolates/util/file_size_helper.dart';
+
+String _route(BuildContext context, String? route) => switch (route) {
+  'direct' => context.trRemote('Direct', '直连'),
+  'relay' => context.trRemote('Encrypted relay', '加密中继'),
+  _ => context.trRemote('Checking route', '正在检测连接方式'),
+};
+
+class RemoteTab extends StatelessWidget {
+  final RemoteSession session;
+
+  const RemoteTab({required this.session});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: session,
+      builder: (context, _) {
+        final state = session.status;
+        final tr = context.trRemote;
+        return ResponsiveListView(
+          key: const PageStorageKey('remote'),
+          padding: const EdgeInsets.all(16),
+          children: [
+            Row(
+              children: [
+                Expanded(child: Text(tr('Remote devices', '跨网设备'), style: Theme.of(context).textTheme.headlineSmall)),
+                if (state != null) ...[
+                  IconButton(tooltip: tr('Refresh', '刷新'), onPressed: session.refresh, icon: const Icon(Icons.refresh)),
+                  IconButton(
+                    tooltip: tr('Turn off remote transfers', '关闭跨网传输'),
+                    onPressed: session.changing
+                        ? null
+                        : () async {
+                            if (await confirmRemote(
+                              context,
+                              title: tr('Turn off remote transfers?', '关闭跨网传输？'),
+                              details: tr(
+                                'This stops active transfers and automatic startup. Your paired devices and files will be kept.',
+                                '将中断当前跨网传输，并停止随应用启动。已配对设备和已收文件会保留。',
+                              ),
+                              action: tr('Turn off', '关闭'),
+                            )) {
+                              await session.disable();
+                            }
+                          },
+                    icon: const Icon(Icons.power_settings_new),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 12),
+            if (session.changing) const LinearProgressIndicator(),
+            if (session.error != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Text(session.error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+              ),
+            if (state == null && !session.changing)
+              _Setup(session: session)
+            else if (state != null) ...[
+              for (final request in state.pending) _ReceivePrompt(request: request, session: session, state: state),
+              Card.filled(
+                margin: EdgeInsets.zero,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(tr('This device', '本机'), style: Theme.of(context).textTheme.labelMedium),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(state.name, style: Theme.of(context).textTheme.titleLarge),
+                                Text(shortId(state.id), style: Theme.of(context).textTheme.bodySmall),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: tr('Copy device ID', '复制设备 ID'),
+                            icon: const Icon(Icons.copy, size: 20),
+                            onPressed: () async {
+                              await Clipboard.setData(ClipboardData(text: state.id));
+                              if (context.mounted) context.showSnackBar(context.trRemote('Device ID copied', '已复制设备 ID'));
+                            },
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 6,
+                        children: [
+                          for (final create in [true, false])
+                            FilledButton.tonalIcon(
+                              onPressed: session.changing
+                                  ? null
+                                  : () => showDialog<void>(
+                                      context: context,
+                                      builder: (_) => PairDialog(session: session, create: create),
+                                    ),
+                              icon: Icon(create ? Icons.qr_code : Icons.link),
+                              label: Text(create ? tr('Invite', '邀请设备') : tr('Paste invitation', '粘贴邀请')),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              Text(tr('Paired devices', '已配对设备'), style: Theme.of(context).textTheme.titleMedium),
+              if (state.peers.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  child: Text(tr('Invite your other device once to send files across networks.', '邀请另一台设备配对，即可跨网络发送文件。')),
+                ),
+              for (final peer in state.peers) _PeerTile(key: ValueKey(peer.id), session: session, peer: peer),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(child: Text(tr('Transfers', '传输记录'), style: Theme.of(context).textTheme.titleMedium)),
+                  TextButton.icon(
+                    onPressed: () => showInbox(context, state.inbox),
+                    icon: const Icon(Icons.folder_open),
+                    label: Text(tr('Inbox', '收件箱')),
+                  ),
+                ],
+              ),
+              if (state.transfers.isEmpty) Text(tr('No transfers this session.', '本次启动后暂无传输。')),
+              for (final transfer in state.transfers) _TransferTile(state: state, transfer: transfer),
+            ],
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _Setup extends StatefulWidget {
+  final RemoteSession session;
+  const _Setup({required this.session});
+
+  @override
+  State<_Setup> createState() => _SetupState();
+}
+
+class _SetupState extends State<_Setup> {
+  late final _name = TextEditingController(text: widget.session.name);
+  late final _relay = TextEditingController(text: widget.session.relay);
+  final _form = GlobalKey<FormState>();
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _relay.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tr = context.trRemote;
+    return Form(
+      key: _form,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const SizedBox(height: 28),
+          Icon(Icons.devices_rounded, size: 64, color: Theme.of(context).colorScheme.primary),
+          const SizedBox(height: 16),
+          Text(
+            tr('Send original files over Wi-Fi or mobile data', '通过 Wi-Fi 或移动网络传送原文件'),
+            style: Theme.of(context).textTheme.titleLarge,
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 18),
+          Text(
+            tr(
+              'Pair once. RemoteSend connects directly when possible. A public relay can forward encrypted data and see connection metadata, but cannot read your files.',
+              '配对后优先直连。必要时由公共中继转发加密数据。中继可见连接元数据，无法读取文件内容。',
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(tr('Starts when you open the app. Mobile data charges may apply.', '开启后随应用启动。使用移动网络可能产生流量费用。')),
+          const SizedBox(height: 20),
+          TextFormField(
+            controller: _name,
+            maxLength: 48,
+            decoration: InputDecoration(labelText: tr('This device’s name', '本机名称'), border: const OutlineInputBorder()),
+            validator: (value) => value == null || value.trim().isEmpty ? tr('Enter a name', '请输入名称') : null,
+          ),
+          ExpansionTile(
+            initiallyExpanded: _relay.text.isNotEmpty,
+            maintainState: true,
+            tilePadding: EdgeInsets.zero,
+            title: Text(tr('Custom relay', '自建中继')),
+            childrenPadding: const EdgeInsets.only(bottom: 16, top: 8),
+            children: [
+              TextFormField(
+                controller: _relay,
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                decoration: InputDecoration(
+                  labelText: tr('HTTPS URL (optional)', 'HTTPS 地址（选填）'),
+                  helperText: tr('Leave empty for public relays. Use off for direct only.', '留空使用公共中继，填 off 仅允许直连。'),
+                  helperMaxLines: 3,
+                  border: const OutlineInputBorder(),
+                ),
+                validator: (value) {
+                  final text = value?.trim() ?? '';
+                  if (text.isEmpty || text == 'off') return null;
+                  final uri = Uri.tryParse(text);
+                  if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty || uri.hasQuery || uri.hasFragment) {
+                    return tr('Enter an HTTPS URL without credentials', '请输入不含凭据的 HTTPS 地址');
+                  }
+                  return null;
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 20),
+          FilledButton.icon(
+            icon: const Icon(Icons.public),
+            onPressed: () async {
+              if (_form.currentState!.validate()) await widget.session.enable(_name.text, _relay.text);
+            },
+            label: Text(tr('Enable remote transfers', '开启跨网传输')),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PeerTile extends StatefulWidget {
+  final RemoteSession session;
+  final RemotePeer peer;
+
+  const _PeerTile({required this.session, required this.peer, super.key});
+
+  @override
+  State<_PeerTile> createState() => _PeerTileState();
+}
+
+class _PeerTileState extends State<_PeerTile> {
+  bool _busy = false;
+
+  Future<void> _action(String action) async {
+    final peer = widget.peer;
+    final session = widget.session;
+    final tr = context.trRemote;
+    setState(() => _busy = true);
+    try {
+      if (action == 'send') {
+        final selection = await FilePicker.pickFiles(allowMultiple: true, withData: false);
+        if (!mounted || selection == null || selection.files.isEmpty) return;
+        if (selection.paths.contains(null)) {
+          context.showSnackBar(context.trRemote('Some files are unavailable. Select local copies.', '部分文件不可用，请选择本地副本。'));
+          return;
+        }
+        final files = selection.files;
+        final size = files.fold(0, (sum, file) => sum + file.size).asReadableFileSize;
+        final count = files.length;
+        final detail = files.take(5).map((file) => file.name).join('\n');
+        if (!await confirmRemote(
+          context,
+          title: tr('Send to ${peer.name}?', '发送至 ${peer.name}？'),
+          details: '${shortId(peer.id)}\n\n$detail${count > 5 ? '\n…' : ''}\n\n${tr('$count files', '$count 个文件')} · $size',
+          action: tr('Send', '发送'),
+        )) {
+          return;
+        }
+        final result = await session.run({'op': 'send', 'peer': peer.id, 'paths': selection.paths.cast<String>()});
+        if (mounted) {
+          final n = (result['files'] as List).length;
+          context.showSnackBar(context.trRemote('Delivered $n files to ${peer.name}', '已向 ${peer.name} 送达 $n 个文件'));
+        }
+      } else if (action == 'forget') {
+        if (await confirmRemote(
+          context,
+          title: tr('Forget ${peer.name}?', '取消与 ${peer.name} 的配对？'),
+          details: tr('This device will need a new invitation to connect again.', '此设备需使用新邀请才能重新连接。'),
+          action: tr('Forget', '取消配对'),
+        )) {
+          await session.run({'op': 'forget', 'peer': peer.id});
+        }
+      } else if (action == 'trust') {
+        if (!peer.autoAccept &&
+            !await confirmRemote(
+              context,
+              title: tr('Auto-accept from ${peer.name}?', '自动接收来自 ${peer.name} 的文件？'),
+              details: tr('All files from this device will be saved without confirmation.', '此设备发送的所有文件都将免确认保存。'),
+              action: tr('Allow', '允许'),
+            )) {
+          return;
+        }
+        await session.run({'op': 'trust', 'peer': peer.id, 'auto_accept': !peer.autoAccept});
+      } else if (action == 'copy') {
+        await Clipboard.setData(ClipboardData(text: peer.id));
+        if (mounted) context.showSnackBar(context.trRemote('Device ID copied', '已复制设备 ID'));
+      }
+    } catch (e) {
+      if (mounted) context.showSnackBar(e.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final peer = widget.peer;
+    final tr = context.trRemote;
+    final sending = widget.session.sending(peer.id);
+    final disabled = _busy || sending || widget.session.changing;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(peer.name, style: Theme.of(context).textTheme.titleMedium, maxLines: 2, overflow: TextOverflow.ellipsis),
+                Text(
+                  peer.online ? '${tr('Online', '在线')} · ${_route(context, peer.route)}' : tr('Offline', '离线'),
+                  style: TextStyle(color: peer.online ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.onSurfaceVariant),
+                ),
+                Text(
+                  '${shortId(peer.id)} · ${peer.autoAccept ? tr('Auto-accept', '自动接收') : tr('Ask each time', '每次询问')}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+          if (sending)
+            const Padding(
+              padding: EdgeInsets.all(12),
+              child: SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+            )
+          else
+            IconButton.filledTonal(
+              tooltip: tr('Send files to ${peer.name}', '发送文件到 ${peer.name}'),
+              onPressed: disabled ? null : () => _action('send'),
+              icon: const Icon(Icons.send_rounded),
+            ),
+          PopupMenuButton<String>(
+            enabled: !disabled,
+            tooltip: tr('Manage ${peer.name}', '管理 ${peer.name}'),
+            onSelected: _action,
+            itemBuilder: (_) => [
+              PopupMenuItem(value: 'trust', child: Text(peer.autoAccept ? tr('Ask each time', '每次询问') : tr('Enable auto-accept', '开启自动接收'))),
+              PopupMenuItem(value: 'copy', child: Text(tr('Copy device ID', '复制设备 ID'))),
+              PopupMenuItem(value: 'forget', child: Text(tr('Forget device', '取消配对'))),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ReceivePrompt extends StatelessWidget {
+  final ReceiveRequest request;
+  final RemoteSession session;
+  final RemoteStatus state;
+  const _ReceivePrompt({required this.request, required this.session, required this.state});
+
+  @override
+  Widget build(BuildContext context) {
+    final tr = context.trRemote;
+    final name = state.peerName(request.peer);
+    Future<void> decide(bool accept) async {
+      try {
+        await session.run({'op': 'decide', 'id': request.id, 'accept': accept});
+      } catch (e) {
+        if (context.mounted) context.showSnackBar(e.toString());
+      }
+    }
+
+    return Card(
+      color: Theme.of(context).colorScheme.secondaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(tr('Receive a batch of files from $name?', '接收来自 $name 的一批文件？'), style: Theme.of(context).textTheme.titleMedium),
+            Text(shortId(request.peer)),
+            Wrap(
+              spacing: 8,
+              children: [
+                TextButton(onPressed: () => decide(false), child: Text(tr('Decline', '拒绝'))),
+                FilledButton(onPressed: () => decide(true), child: Text(tr('Accept once', '仅本次接收'))),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TransferTile extends StatelessWidget {
+  final RemoteStatus state;
+  final RemoteMap transfer;
+  const _TransferTile({required this.state, required this.transfer});
+
+  @override
+  Widget build(BuildContext context) {
+    final t = transfer;
+    final tr = context.trRemote;
+    final name = t['name'] as String;
+    final done = (t['done'] as num).toInt();
+    final total = (t['total'] as num).toInt();
+    final speed = ((t['bytes_per_second'] as num?) ?? 0).round();
+    final incoming = t['direction'] == 'receive';
+    final peer = state.peerName(t['peer'] as String);
+    final complete = t['state'] == 'complete';
+    final active = t['state'] == 'active';
+    final details = [
+      if (active) '${done.asReadableFileSize} / ${total.asReadableFileSize}' else total.asReadableFileSize,
+      if (active) '${speed.asReadableFileSize}/s',
+      if (complete) tr('Complete', '已完成'),
+      if (!active && !complete) tr('Failed', '失败'),
+    ];
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(incoming ? Icons.south_west : Icons.north_east, size: 18),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(name, style: Theme.of(context).textTheme.titleSmall, maxLines: 2, overflow: TextOverflow.ellipsis),
+              ),
+              if (incoming && complete)
+                IconButton(
+                  tooltip: tr('Open file', '打开文件'),
+                  onPressed: () => openReceivedFile(context, state.inbox, name),
+                  icon: const Icon(Icons.open_in_new),
+                ),
+            ],
+          ),
+          Text('$peer · ${_route(context, t['route'] as String?)}', style: Theme.of(context).textTheme.bodySmall),
+          Text(details.join(' · ')),
+          if (active) LinearProgressIndicator(value: total > 0 ? (done / total).clamp(0.0, 1.0) : null, semanticsLabel: name),
+          if (t['error'] != null) Text(t['error'] as String, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+        ],
+      ),
+    );
+  }
+}
