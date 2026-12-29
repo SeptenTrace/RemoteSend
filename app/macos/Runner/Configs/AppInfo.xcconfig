@@ -11,4 +11,4 @@ PRODUCT_NAME = RemoteSend
 PRODUCT_BUNDLE_IDENTIFIER = io.github.septentrace.remotesend
 
 // The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright © 2022-2026 Tien Nam Do and RemoteSend contributors
+PRODUCT_COPYRIGHT = Copyright © 2022-2026 Tien Nam Do
