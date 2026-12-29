@@ -23,6 +23,8 @@ jobs:
         run: cargo test --locked -p remotesend
       - name: Compile
         run: cargo build --release --locked -p remotesend
+      - name: Exercise packaged CLI protocol
+        run: python support/tests/remotesend_cli.py
       - name: Archive Linux CLI
         if: runner.os == 'Linux'
         run: |
@@ -35,7 +37,7 @@ jobs:
           target/release/remotesend.exe --help
           Compress-Archive -Path target/release/remotesend.exe -DestinationPath remotesend-windows-x64.zip
           $hash = (Get-FileHash -Algorithm SHA256 -Path remotesend-windows-x64.zip).Hash.ToLower()
-          "$hash  remotesend-windows-x64.zip" | Set-Content -Encoding ascii remotesend-windows-x64.zip.sha256
+          "$hash  remotesend-windows-x64.zip`n" | Set-Content -NoNewline -Encoding ascii remotesend-windows-x64.zip.sha256
       - uses: actions/upload-artifact@v6
         with:
           name: remotesend-${{ matrix.os }}

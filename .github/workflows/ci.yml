@@ -90,6 +90,8 @@ jobs:
           cargo fmt --package remotesend --check
           cargo clippy --locked --package remotesend --all-targets -- -D warnings
           cargo test --locked --package remotesend
+          cargo build --locked --package remotesend
+          python3 support/tests/remotesend_cli.py --binary target/debug/remotesend
       - name: Clippy (core)
         working-directory: packages/core
         run: cargo clippy --features full --all-targets
