@@ -5,7 +5,7 @@ This optional macOS/Linux stdio server uses the [official Python MCP SDK](https:
 | Tool | Inputs and result |
 | --- | --- |
 | `remotesend_devices` | No arguments. Returns approved, paired devices with full IDs, labels, online status and routes. |
-| `remotesend_probe` | Takes `device_id` and optional `ipv6_only`. Checks one approved paired device without sending files. Returns `peer`, `elapsed_ms` and path information. Allows up to six extra seconds for a relay connection to upgrade to direct UDP. |
+| `remotesend_probe` | Takes `device_id` and optional `ipv6_only`. Checks one approved paired device without sending files. Returns `peer`, `elapsed_ms`, the probe count `attempts` when available, and path information. Only a stalled direct ping can reconnect once. Allows up to six extra seconds for a relay connection to upgrade to direct UDP. |
 | `remotesend_send` | Takes `device_id`, `files` (1–128 distinct relative paths in one outbox) and optional `ipv6_only`. Returns path information, speed, transferred bytes and verified file receipts including BLAKE3 and resumed bytes. |
 
 Use the full allowlisted device ID. By default, `ipv6_only` is `false`. Set it to `true` on a probe or send to use only direct IPv6 addresses known for that peer. The CLI fails if there is no suitable path. This mode skips general discovery, IPv4 and relays. For an IPv6-only workflow, call these tools directly with the known ID and skip `remotesend_devices`.

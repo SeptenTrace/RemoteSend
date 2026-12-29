@@ -161,10 +161,12 @@ class Adapter(unittest.IsolatedAsyncioTestCase):
             result = await session.call_tool("remotesend_probe", args)
             self.assertEqual(result.structured_content, {"peer": PHONE, "elapsed_ms": 12, **probe})
             self.assertNotIn("PRIVATE", str(result))
-            reports.write_text(json.dumps([strict, delivery]))
+            reports.write_text(json.dumps([{**strict, "attempts": 2}, delivery]))
             args["ipv6_only"] = True
             result = await session.call_tool("remotesend_probe", args)
-            self.assertEqual(result.structured_content, {"peer": PHONE, "elapsed_ms": 12, **strict})
+            self.assertEqual(
+                result.structured_content, {"peer": PHONE, "elapsed_ms": 12, "attempts": 2, **strict}
+            )
             self.assertEqual(list(self.home.iterdir()), [self.home / "identity.key"])
             result = await session.call_tool("remotesend_send", {**args, "files": ["--help"]})
             self.assertFalse(result.is_error, result)
@@ -189,6 +191,7 @@ class Adapter(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(OTHER, str(result))
                 self.assertNotIn("PRIVATE", str(result))
             invalid = {"route": "direct", "path": secret, "initial_path": [secret], "payload_path": secret}
+            invalid["attempts"] = secret
             reports.write_text(json.dumps([invalid, invalid]))
             probe = await session.call_tool("remotesend_probe", {"device_id": PHONE})
             sent = await session.call_tool("remotesend_send", {"device_id": PHONE, "files": ["--help"]})

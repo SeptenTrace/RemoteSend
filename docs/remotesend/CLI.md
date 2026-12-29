@@ -30,7 +30,7 @@ remotesend --json probe --to Phone --ipv6-only
 remotesend --json send --to Phone --ipv6-only -- ./photo.png
 ```
 
-`--wait` accepts 1–8 seconds, default 6. It gives an established relay connection extra time to switch to a selected direct path. A working direct path can return immediately. The initial handshake has a separate timeout of up to 18 seconds. The total includes the final authenticated ping. A probe neither requests consent nor uploads a test file.
+`--wait` accepts 1–8 seconds, default 6. It gives an established relay connection extra time to switch to a selected direct path. A working direct path can return immediately. The initial handshake has a separate timeout of up to 18 seconds. The total includes the authenticated ping. If a direct connection completes the handshake but stalls for two seconds on its ping, the CLI retries just that ping on a fresh connection within the original ten-second control budget. The `attempts` field counts these probes. An explicit denial ends the request immediately. A probe neither requests consent nor uploads a test file.
 
 `--ipv6-only` disables IPv4, Internet discovery and relay transport for that sender process. It cannot be combined with a forced or custom relay. It requires a usable saved IPv6 address and a reachable receiver. A failed strict probe can reflect stale hints or a firewall even when automatic routing can establish direct IPv6 with relay coordination. Normal sends retain IPv4 and relay fallback.
 

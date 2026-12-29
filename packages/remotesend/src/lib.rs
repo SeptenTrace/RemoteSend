@@ -649,7 +649,7 @@ impl Node {
         }
     }
 
-    /// Observe a single paired connection without requesting a transfer. Send
+    /// Observe a paired connection without requesting a transfer. Send
     /// Ping after the wait so even older receivers keep the connection open.
     pub async fn probe(&self, peer: &str, wait: Duration) -> Result<Value> {
         ensure!(
@@ -658,12 +658,31 @@ impl Node {
         );
         let addr = self.access.lock().unwrap().db.resolve(peer)?.addr;
         let start = Instant::now();
-        let conn = self.connect(addr).await?;
+        let conn = self.connect(addr.clone()).await?;
         let initial = Path::selected(&conn);
         if !self.config.relay_only {
             wait_direct(&conn, wait).await;
         }
-        let (conn, mut tx, _, reply) = self.request_on(conn, self.ping(), CONTROL).await?;
+        // A phone waking on a new route can finish the handshake but then
+        // miss the first control response. Only the read-only ping is safe
+        // to reissue. Never retry a denial, pairing or upload request here.
+        let mut attempts = 1;
+        let direct = Path::selected(&conn).route() == "direct";
+        let ping = self.request_on(conn, self.ping(), CONTROL);
+        let (conn, mut tx, _, reply) = if direct {
+            let first = Duration::from_secs(2);
+            match timeout(first, ping).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    attempts = 2;
+                    timeout(CONTROL - first, self.request(addr, self.ping(), CONTROL))
+                        .await
+                        .context("no response from device on a fresh connection")??
+                }
+            }
+        } else {
+            ping.await?
+        };
         ensure!(
             matches!(reply, Reply::Ok { .. }),
             "unexpected probe response"
@@ -672,7 +691,7 @@ impl Node {
         let _ = tx.finish();
         Ok(
             json!({"peer":conn.remote_id().to_string(),"route":path.route(),"path":path,
-            "initial_path":initial,"elapsed_ms":start.elapsed().as_millis()}),
+            "initial_path":initial,"attempts":attempts,"elapsed_ms":start.elapsed().as_millis()}),
         )
     }
 
@@ -995,6 +1014,52 @@ mod tests {
         let mapped = EndpointAddr::new(clean.id).with_ip_addr("[::ffff:127.0.0.1]:123".parse()?);
         assert_eq!(node.clean(mapped)?.ip_addrs().count(), 0);
         node.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_stalled_read_only_probe_reconnects() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let client = Node::start_with_policy(test_config(&dir), false, Incoming::Disabled).await?;
+        let peer = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await?;
+        Node::remember(
+            &mut client.access.lock().unwrap(),
+            Peer {
+                name: "phone".into(),
+                addr: peer.addr(),
+                auto_accept: false,
+            },
+        )?;
+        let answering = tokio::spawn(async move {
+            let stalled = peer.accept().await.context("no first handshake")?.await?;
+            let (_tx, mut rx) = stalled.accept_bi().await?;
+            assert!(matches!(
+                wire::read::<Hello>(&mut rx).await?,
+                Hello::Ping { .. }
+            ));
+            // Keep the first stream open, withholding the reply. The retry
+            // must authenticate a fresh connection and send only another ping.
+            let fresh = peer.accept().await.context("no retry")?.await?;
+            let (mut tx, mut rx) = fresh.accept_bi().await?;
+            assert!(matches!(
+                wire::read::<Hello>(&mut rx).await?,
+                Hello::Ping { .. }
+            ));
+            wire::write(&mut tx, &Reply::Ok { ipv6: Vec::new() }).await?;
+            tx.finish()?;
+            let _ = tx.stopped().await;
+            Ok::<_, anyhow::Error>(())
+        });
+        let result = timeout(CONTROL, client.probe("phone", Duration::from_secs(1))).await??;
+        assert_eq!(result["attempts"], 2);
+        assert_eq!(result["route"], "direct");
+        assert!(!client.config.inbox.exists());
+        timeout(CONTROL, answering).await???;
+        client.close().await;
         Ok(())
     }
 

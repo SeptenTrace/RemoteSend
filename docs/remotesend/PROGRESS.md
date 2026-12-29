@@ -9,6 +9,8 @@
 * **Cellular status.** A separate paired handset answered one automatic probe that began on a relay and ended on direct IPv4. Its network type was unconfirmed during that probe. A subsequent small transfer returned no verified receipt. The earlier confirmed 5G delivery used a relay. Direct IPv6 on 5G and an in-flight Wi-Fi to cellular handoff remain open.
 * **Regression tests.** Android lifecycle tests cover switching networks, background and resume, plugin errors and stopping during a notification. CLI tests exercise direct IPv4 or IPv6, strict IPv6, and a separate public relay-only run. Control-message compatibility, port conflicts, hint validation, cancellation and per-file route history are covered in Rust.
 
+Repeated direct probes on the sleeping handset exposed intermittent missing control replies after successful handshakes. A direct probe can now reconnect once within the control budget. A real QUIC regression withholds the first reply and verifies a second authenticated ping. The retry never reissues a file request. A follow-up on the same phone completed all ten strict IPv6 probes and both automatic probes. The automatic probes selected different IP families. This short run does not establish overnight availability.
+
 ## Implementation
 
 | Area | Current state |

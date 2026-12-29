@@ -172,7 +172,11 @@ def make_server(cli: Path, home: Path, outbox: Path, allowed: set[str], relay: s
             result.get("peer") == device_id and type(elapsed) is int and elapsed >= 0,
             "Invalid probe response.",
         )
-        return {"peer": device_id, "elapsed_ms": elapsed, **connection_fields(result)}
+        report = {"peer": device_id, "elapsed_ms": elapsed, **connection_fields(result)}
+        attempts = result.get("attempts")
+        if type(attempts) is int and attempts in (1, 2):
+            report["attempts"] = attempts
+        return report
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True))
     async def remotesend_send(device_id: str, files: list[str], ipv6_only: bool = False) -> dict[str, object]:
