@@ -10,7 +10,7 @@ typealias FileBookmarkData = Data
  - Tag: share-handoff
  */
 struct ShareHandoff: Codable {
-    static let fileExtension = "localsendshare"
+    static let fileExtension = "remotesendshare"
 
     /// Handoff files that the main app never picked up are removed after this time.
     private static let maxAge: TimeInterval = 60 * 60

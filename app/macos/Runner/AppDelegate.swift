@@ -42,8 +42,8 @@ class AppDelegate: FlutterAppDelegate {
     override func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.servicesProvider = self
         
-        let localsendBrandColor = NSColor(red: 0, green: 0.392, blue: 0.353, alpha: 0.8) // #00645a
-        DockProgress.style = .squircle(color: localsendBrandColor)
+        let brandColor = NSColor(red: 0.12, green: 0.29, blue: 0.77, alpha: 0.9)
+        DockProgress.style = .squircle(color: brandColor)
         
         isLaunchedAsLoginItem = LaunchAtLogin.wasLaunchedAtLogin
         for result in pendingLoginItemResults {
@@ -160,9 +160,9 @@ class AppDelegate: FlutterAppDelegate {
                 result(FlutterError(code: "WINDOW_UNAVAILABLE", message: "Main window is unavailable", details: nil))
                 return
             }
-            result(window.setFrameUsingName("LocalSendMainWindow"))
+            result(window.setFrameUsingName("RemoteSendMainWindow"))
         case "configureWindowFrameAutosave":
-            let windowFrameStorageName = "LocalSendMainWindow"
+            let windowFrameStorageName = "RemoteSendMainWindow"
             guard let arguments = call.arguments as? [String: Any],
                   let enabled = arguments["enabled"] as? Bool else {
                 result(FlutterError(code: "INVALID_ARGUMENT", message: "Expected window frame autosave options", details: nil))

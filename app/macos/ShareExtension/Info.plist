@@ -9,7 +9,7 @@
 	<key>CFBundleIconFile</key>
 	<string>icon</string>
 	<key>CFBundleDisplayName</key>
-	<string>LocalSend</string>
+	<string>RemoteSend</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionAttributes</key>
