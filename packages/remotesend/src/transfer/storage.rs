@@ -83,6 +83,11 @@ fn private(metadata: &Metadata) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        ensure!(
+            metadata.uid() == unsafe { libc::geteuid() },
+            "private state belongs to another user"
+        );
         ensure!(
             metadata.mode() & 0o077 == 0,
             "insecure private state permissions"
@@ -95,12 +100,39 @@ fn private(metadata: &Metadata) -> Result<()> {
     Ok(())
 }
 
+// Never preallocate untrusted advertised lengths. Check the actual volume,
+// including when the inbox lives on a different filesystem from the identity.
+// Recheck during large writes so simultaneous transfers do not independently
+// assume all available space is theirs. OS write errors are still definitive.
+#[cfg(unix)]
+fn check_space(file: &File, remaining: u64) -> Result<()> {
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+    let mut stats = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: file owns a valid descriptor and stats is writable for the entire
+    // fstatvfs call. Only the successful call initializes the structure.
+    let stats = unsafe {
+        if libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        stats.assume_init()
+    };
+    let block = stats.f_frsize as u128;
+    let available = stats.f_bavail as u128 * block;
+    let reserve = (stats.f_blocks as u128 * block / 100).min(64 * 1024 * 1024);
+    ensure!(
+        available >= remaining as u128 + reserve,
+        "insufficient free space in inbox"
+    );
+    Ok(())
+}
+
 async fn state_dir(inbox: &Path) -> Result<PathBuf> {
     fs::create_dir_all(inbox).await?;
     let meta = fs::symlink_metadata(inbox).await?;
     ensure!(meta.is_dir() && plain_path(&meta), "invalid inbox");
     let state = inbox.join(STATE);
     let mut builder = fs::DirBuilder::new();
+    builder.recursive(false);
     #[cfg(unix)]
     builder.mode(0o700);
     if let Err(e) = builder.create(&state).await
@@ -174,6 +206,7 @@ enum Destination {
 pub(super) struct Target {
     pub offset: u64,
     pub hasher: blake3::Hasher,
+    expected: u64,
     // This lock also covers the interval in which the partial is renamed.
     marker: File,
     destination: Destination,
@@ -198,6 +231,7 @@ impl Target {
                 return Ok(Self {
                     offset: offer.size,
                     hasher,
+                    expected: offer.size,
                     marker,
                     destination: Destination::Published(name),
                 });
@@ -210,10 +244,13 @@ impl Target {
             file.set_len(0).await?;
         }
         let offset = file.metadata().await?.len();
+        #[cfg(unix)]
+        check_space(&file, offer.size - offset)?;
         let hasher = hash_prefix(&mut file, offset, buf).await?;
         Ok(Self {
             offset,
             hasher,
+            expected: offer.size,
             marker,
             destination: Destination::Partial(Part { path, file }),
         })
@@ -236,9 +273,16 @@ impl Target {
     }
 
     pub async fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        let end = self.offset + bytes.len() as u64;
+        ensure!(end <= self.expected, "file body exceeds declared size");
+        #[cfg(unix)]
+        if self.offset / (16 * 1024 * 1024) != end / (16 * 1024 * 1024) {
+            let remaining = self.expected - self.offset;
+            check_space(&self.partial()?.file, remaining)?;
+        }
         self.partial()?.file.write_all(bytes).await?;
         self.hasher.update(bytes);
-        self.offset += bytes.len() as u64;
+        self.offset = end;
         Ok(())
     }
 
@@ -248,8 +292,10 @@ impl Target {
             Destination::Partial(part) => part,
         };
         part.file.flush().await?;
+        let meta = part.file.metadata().await?;
+        private(&meta)?;
         ensure!(
-            part.file.metadata().await?.len() == self.offset,
+            meta.len() == self.expected && self.offset == self.expected,
             "partial file size changed"
         );
         part.file.sync_all().await?;

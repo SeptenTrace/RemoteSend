@@ -198,3 +198,153 @@ fn names_are_portable_and_cannot_address_private_state() {
         storage::validate_name(valid).unwrap();
     }
 }
+
+#[tokio::test]
+async fn concurrent_same_name_different_contents_are_both_preserved() {
+    let dir = tempdir().unwrap();
+    let inbox = dir.path().join("inbox");
+    let a = dir.path().join("file");
+    let b = dir.path().join("other/file");
+    fs::create_dir(dir.path().join("other")).unwrap();
+    fs::write(&a, b"first").unwrap();
+    fs::write(&b, b"second").unwrap();
+    let (one, two) = ([a], [b]);
+    let (first, second) = tokio::join!(transfer(&one, &inbox), transfer(&two, &inbox));
+    assert_ne!(first[0].name, second[0].name);
+    assert_eq!(fs::read(inbox.join(&first[0].name)).unwrap(), b"first");
+    assert_eq!(fs::read(inbox.join(&second[0].name)).unwrap(), b"second");
+}
+
+#[tokio::test]
+async fn partials_are_exclusive_and_bound_to_authenticated_peer() {
+    let temp = tempdir().unwrap();
+    let offer = offer("file", b"original");
+    let mut buf = vec![0; BUFFER];
+    let mut first = storage::Target::open(temp.path(), PEER, &offer, &mut buf)
+        .await
+        .unwrap();
+    first.append(b"orig").await.unwrap();
+    assert!(
+        storage::Target::open(temp.path(), PEER, &offer, &mut buf)
+            .await
+            .is_err()
+    );
+    let other = storage::Target::open(temp.path(), "other", &offer, &mut buf)
+        .await
+        .unwrap();
+    assert_eq!(other.offset, 0);
+}
+
+#[tokio::test]
+async fn forged_acknowledgement_cannot_report_success() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("file");
+    fs::write(&path, b"one").unwrap();
+    let (client, mut server) = duplex(8192);
+    let (mut r, mut w) = split(client);
+    let fake = async {
+        assert!(matches!(
+            read_frame(&mut server).await.unwrap(),
+            Frame::Batch { .. }
+        ));
+        assert!(matches!(
+            read_frame(&mut server).await.unwrap(),
+            Frame::Offer(_)
+        ));
+        write_frame(
+            &mut server,
+            Frame::Resume {
+                offset: 0,
+                prefix: blake3::hash(b"").to_hex().to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_frame(&mut server).await.unwrap(),
+            Frame::Start { offset: 0 }
+        ));
+        let mut data = [0; 3];
+        server.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"one");
+        write_frame(
+            &mut server,
+            Frame::Stored(Receipt {
+                name: "file".into(),
+                size: 3,
+                resumed: 0,
+                blake3: blake3::hash(b"two").to_hex().to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+    };
+    let paths = [path];
+    let ((), sent) = tokio::join!(fake, send(&mut r, &mut w, &paths, progress()));
+    assert!(sent.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refuses_links_for_sources_and_state_and_never_overwrites_link_targets() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempdir().unwrap();
+    let inbox = dir.path().join("inbox");
+    fs::create_dir(&inbox).unwrap();
+    let victim = dir.path().join("victim");
+    fs::write(&victim, b"keep").unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&victim, inbox.join("file")).unwrap();
+    assert!(storage::open_source(&inbox.join("file")).await.is_err());
+
+    let data = dir.path().join("file");
+    fs::write(&data, b"new").unwrap();
+    let receipt = transfer(&[data], &inbox).await;
+    assert_eq!(receipt[0].name, "file (1)");
+    let state = inbox.join(".remotesend-v1");
+    let marker = fs::read_dir(&state)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(marker.extension().unwrap(), "name");
+    let offered = offer("file", b"new");
+    let mut buf = vec![0; BUFFER];
+    fs::remove_file(&marker).unwrap();
+    symlink(&victim, &marker).unwrap();
+    assert!(
+        storage::Target::open(&inbox, PEER, &offered, &mut buf)
+            .await
+            .is_err()
+    );
+    fs::remove_file(&marker).unwrap();
+    fs::hard_link(&victim, &marker).unwrap();
+    assert!(
+        storage::Target::open(&inbox, PEER, &offered, &mut buf)
+            .await
+            .is_err()
+    );
+    fs::rename(&state, inbox.join("archived")).unwrap();
+    symlink(dir.path(), &state).unwrap();
+    assert!(
+        storage::Target::open(&inbox, PEER, &offered, &mut buf)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(victim).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn impossible_file_size_is_rejected_before_receiving_data() {
+    let dir = tempdir().unwrap();
+    let mut offered = offer("large", b"");
+    offered.size = u64::MAX;
+    let mut buf = vec![0; BUFFER];
+    assert!(
+        storage::Target::open(dir.path(), PEER, &offered, &mut buf)
+            .await
+            .is_err()
+    );
+}
