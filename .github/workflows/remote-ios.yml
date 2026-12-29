@@ -26,9 +26,8 @@ jobs:
           set -euo pipefail
           flutter pub get
           flutter build ios --release --no-pub --no-codesign
+          python3 -B ../support/tests/remotesend_ios.py --verify-only device --app build/ios/iphoneos/Runner.app
           cd build/ios/iphoneos
-          id=$(plutil -extract CFBundleIdentifier raw Runner.app/Info.plist)
-          [[ "$id" = io.github.septentrace.remotesend ]]
           nm -gU Runner.app/Frameworks/rust_lib_localsend_app.framework/rust_lib_localsend_app > symbols.txt
           grep -w _remotesend_command_v1 symbols.txt
           grep -w _remotesend_free_v1 symbols.txt

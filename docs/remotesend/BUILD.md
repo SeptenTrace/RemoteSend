@@ -28,7 +28,7 @@ From the repository root, set `REMOTESEND_DIST` to an output directory if desire
 * **macOS CLI** uses `rustup target add aarch64-apple-darwin x86_64-apple-darwin` and `bash support/scripts/compile_mac_cli.sh all`. Use `arm64` or `x64` to build one architecture.
 * **Android arm64** requires JDK 17, Android SDK 36, Build Tools 36.0.0, the Flutter-selected NDK and the Rust target `aarch64-linux-android`. Set `ANDROID_HOME`. Configure the ignored `app/android/key.properties` with `storeFile`, `storePassword`, `keyAlias` and `keyPassword`. Keep the keystore outside this checkout. Set `storeFile` to an absolute path. Run `REMOTESEND_ANDROID_TARGETS=android-arm64 bash support/scripts/compile_android_apk.sh`. The script verifies the app ID, rejects debug builds and checks the APK signature. Back up the signing key separately for in-place upgrades.
 * **Linux and Windows** use the [desktop preview workflow](../../.github/workflows/remote-desktop.yml). It checks the native FFI response, launches the app on a fresh runner and waits for its LAN listener. The Windows archive is unsigned. The [CLI workflow](../../.github/workflows/remote-cli.yml) builds the binaries independently.
-* **iOS** uses `rustup target add aarch64-apple-ios` followed by `cd app && flutter build ios --release --no-codesign`. An unsigned archive is for build verification. A matching provisioning profile, entitlements and signing identity are necessary for device deployment.
+* **iOS** uses `rustup target add aarch64-apple-ios` followed by `(cd app && flutter build ios --release --no-codesign)`. Before archiving, run `python3 -B support/tests/remotesend_ios.py --verify-only device` from the repository root. The [unsigned build workflow](../../.github/workflows/remote-ios.yml) runs the same check. A matching provisioning profile, entitlements and signing identity are necessary for device deployment.
 
 ## Reproduce the cross-network check
 
@@ -54,6 +54,8 @@ Only the sender process is interrupted. A retry must report a verified prefix at
 ## Test a simulator build on macOS
 
 Install an iOS runtime in Xcode and use `xcrun simctl list runtimes` to choose its identifier. The example uses iOS 26.5 and an iPhone 17 Pro. Change `--device-type` if the installed runtime requires a different device. The Objective-C build hook runs with a filtered environment. If Xcode lives outside the system default, ensure `xcrun --show-sdk-path --sdk iphoneos` and its `iphonesimulator` equivalent also work without an inherited `DEVELOPER_DIR`. A wrapper on a build-only PATH can select that Xcode for the hook.
+
+Use separate build directories for the simulator and a device when possible. Both use arm64, and switching targets in one checkout can leave a device-only `objective_c.framework` in a simulator bundle. The app can start its LAN listener while file access and the paired receiver fail. The simulator test checks the embedded platform and architecture of the runner, Flutter, app, Objective-C and Rust binaries before boot. Use `--verify-only simulator` for just this check. If the targets are mixed, move the generated `install_code_assets.stamp` files out of the iOS subdirectories of `app/.dart_tool/flutter_build/` (identified by `ios_arm64` in the adjacent `native_assets.json`) and rebuild the intended target.
 
 ```sh
 rustup target add aarch64-apple-ios-sim x86_64-apple-ios

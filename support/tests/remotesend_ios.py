@@ -1,7 +1,7 @@
-"""Exercise a simulator build on macOS with a disposable, pre-paired profile.
+"""Check an iOS bundle or exercise it with a disposable simulator profile.
 
-Creates its own iOS Simulator, then shuts down and deletes only that simulator.
-Both CLI profiles use direct transport. No phone, signing team or relay required.
+With --runtime, create and remove only the test's own simulator. Both CLI
+profiles use direct transport. No phone, signing team or relay required.
 """
 
 import argparse
@@ -20,6 +20,39 @@ from pathlib import Path
 from remotesend_cli import Profile, check, event, online, verify_delivery
 
 APP = "io.github.septentrace.remotesend"
+
+
+def check_bundle(app, target):
+    check(
+        plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"] == APP,
+        "Unexpected app ID",
+    )
+    # Both targets use arm64. Flutter may reuse a device framework when
+    # switching targets, which only fails once Dart calls the native library.
+    expected = "IOS" if target == "device" else "IOSSIMULATOR"
+    runner_archs = set()
+    for name in ("Runner", "App", "Flutter", "objective_c", "rust_lib_localsend_app"):
+        binary = (
+            app / name
+            if name == "Runner"
+            else app / "Frameworks" / f"{name}.framework" / name
+        )
+        archs = set(
+            subprocess.check_output(
+                ["xcrun", "lipo", "-archs", binary], text=True
+            ).split()
+        )
+        info = subprocess.check_output(
+            ["xcrun", "vtool", "-show-build", binary], text=True
+        )
+        platforms = re.findall(r"^\s*platform\s+(\S+)", info, re.MULTILINE)
+        check(
+            bool(archs) and platforms == [expected] * len(archs),
+            f"{name} must target {expected} in every slice. Rebuild with fresh iOS native assets.",
+        )
+        if name == "Runner":
+            runner_archs = archs
+        check(runner_archs <= archs, f"{name} is missing a Runner architecture")
 
 
 def simctl(*args, check_exit=True):
@@ -141,25 +174,31 @@ async def smoke(root, args, udid, container):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--app", type=Path, default=Path("app/build/ios/iphonesimulator/Runner.app")
-    )
+    parser.add_argument("--app", type=Path)
     parser.add_argument("--binary", default="remotesend")
     parser.add_argument(
         "--device-type", default="com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--verify-only",
+        choices=("device", "simulator"),
+        help="Check the app and its embedded frameworks without booting a simulator",
+    )
+    mode.add_argument(
         "--runtime",
-        required=True,
         help="iOS runtime ID from xcrun simctl list runtimes",
     )
     args = parser.parse_args()
     args.relay_only, args.relay = False, "off"
+    target = args.verify_only or "simulator"
+    if args.app is None:
+        output = "iphoneos" if target == "device" else "iphonesimulator"
+        args.app = Path("app/build/ios") / output / "Runner.app"
     args.app = args.app.resolve(strict=True)
-    check(
-        plistlib.loads((args.app / "Info.plist").read_bytes())["CFBundleIdentifier"]
-        == APP,
-        "Unexpected app ID",
-    )
+    check_bundle(args.app, target)
+    if args.verify_only:
+        print(json.dumps({"ok": True, "target": target}))
+        raise SystemExit(0)
     with tempfile.TemporaryDirectory() as temp, simulator(args) as device:
         asyncio.run(smoke(Path(temp), args, *device))
