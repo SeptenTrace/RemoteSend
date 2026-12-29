@@ -8,6 +8,7 @@ import 'package:localsend_app/model/state/settings_state.dart';
 import 'package:localsend_app/provider/persistence_provider.dart';
 import 'package:localsend_app/provider/window_dimensions_provider.dart';
 import 'package:localsend_app/util/native/platform_check.dart';
+import 'package:localsend_isolates/constants.dart';
 import 'package:localsend_isolates/isolate.dart';
 import 'package:localsend_isolates/model/device.dart';
 import 'package:refena_flutter/refena_flutter.dart';
@@ -124,6 +125,7 @@ class SettingsService extends PureNotifier<SettingsState> {
   }
 
   Future<void> setPort(int port) async {
+    port = validLanPort(port);
     await _persistence.setPort(port);
     state = state.copyWith(
       port: port,
@@ -145,6 +147,7 @@ class SettingsService extends PureNotifier<SettingsState> {
   }
 
   Future<void> setDiscoveryTimeout(int timeout) async {
+    timeout = validDiscoveryTimeout(timeout);
     await _persistence.setDiscoveryTimeout(timeout);
     state = state.copyWith(
       discoveryTimeout: timeout,

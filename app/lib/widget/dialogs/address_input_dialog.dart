@@ -76,7 +76,7 @@ class _AddressInputDialogState extends State<AddressInputDialog> with Refena {
     late final client = ref
         .read(httpProvider)
         .registrationClient(
-          timeoutMs: settings.discoveryTimeout > 0 && settings.discoveryTimeout <= 0xffffffff ? settings.discoveryTimeout : defaultDiscoveryTimeout,
+          timeoutMs: validDiscoveryTimeout(settings.discoveryTimeout),
           fingerprint: recent?.fingerprint,
         );
     final futures = candidates.map((input) async {

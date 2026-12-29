@@ -328,7 +328,7 @@ class PersistenceService {
   }
 
   int getPort() {
-    return _prefs.getInt(_portKey) ?? defaultPort;
+    return validLanPort(_prefs.getInt(_portKey));
   }
 
   Future<void> setPort(int port) async {
@@ -360,7 +360,7 @@ class PersistenceService {
   }
 
   int getDiscoveryTimeout() {
-    return _prefs.getInt(_timeoutKey) ?? defaultDiscoveryTimeout;
+    return validDiscoveryTimeout(_prefs.getInt(_timeoutKey));
   }
 
   Future<void> setDiscoveryTimeout(int timeout) async {

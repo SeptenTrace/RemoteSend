@@ -128,9 +128,7 @@ class ServerService extends Notifier<ServerState?> {
       alias = generateRandomAlias();
     }
 
-    if (port < 0 || port > 65535) {
-      port = defaultPort;
-    }
+    port = validLanPort(port);
 
     _logger.info('Starting server...');
 
