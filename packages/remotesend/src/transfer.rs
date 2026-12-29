@@ -204,6 +204,24 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
+    send_when_ready(read, write, paths, progress, std::future::ready(()), || {}).await
+}
+
+/// Let address discovery run during hashing and resume negotiation. A fully
+/// resumed batch needs no payload and never spends time waiting for a route.
+pub(crate) async fn send_when_ready<R, W>(
+    read: &mut R,
+    write: &mut W,
+    paths: &[PathBuf],
+    progress: Progress,
+    ready: impl Future<Output = ()> + Send,
+    mut confirmed: impl FnMut() + Send,
+) -> Result<Vec<Receipt>>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut ready = Some(ready);
     Summary::inspect(paths).await?;
     write_frame(write, Frame::Batch { count: paths.len() }).await?;
     let mut buf = vec![0; BUFFER];
@@ -243,6 +261,11 @@ where
         if offset == 0 {
             file.rewind().await?;
         }
+        if offset < size
+            && let Some(wait) = ready.take()
+        {
+            wait.await;
+        }
         write_frame(write, Frame::Start { offset }).await?;
         let mut done = offset;
         progress(name, done, size);
@@ -274,6 +297,7 @@ where
                 && receipt.blake3 == digest.to_hex().as_str(),
             "incorrect file receipt"
         );
+        confirmed();
         receipts.push(receipt);
     }
     Ok(receipts)
@@ -290,7 +314,7 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    receive_checked(read, write, inbox, peer, progress, None).await
+    receive_checked(read, write, inbox, peer, progress, None, || {}).await
 }
 
 pub(crate) async fn receive_checked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -300,8 +324,9 @@ pub(crate) async fn receive_checked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>
     peer: &str,
     progress: Progress,
     approved: Option<&Summary>,
+    confirmed: impl FnMut() + Send,
 ) -> Result<Vec<Receipt>> {
-    let result = receive_batch(read, write, inbox, peer, progress, approved).await;
+    let result = receive_batch(read, write, inbox, peer, progress, approved, confirmed).await;
     if result.is_err() {
         // Never return local paths, private state or detailed filesystem errors.
         let _ = timeout(Duration::from_secs(2), write_frame(write, Frame::Rejected)).await;
@@ -316,6 +341,7 @@ async fn receive_batch<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     peer: &str,
     progress: Progress,
     approved: Option<&Summary>,
+    mut confirmed: impl FnMut() + Send,
 ) -> Result<Vec<Receipt>> {
     let Frame::Batch { count } = read_frame(read).await? else {
         bail!("missing batch header");
@@ -399,6 +425,7 @@ async fn receive_batch<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         };
         write_frame(write, Frame::Stored(receipt.clone())).await?;
         progress(&receipt.name, offer.size, offer.size);
+        confirmed();
         receipts.push(receipt);
     }
     Ok(receipts)

@@ -116,6 +116,8 @@ class Profile:
     async def process(self, *cmd):
         # Never forward raw output, even for a failed command. Only pair reads
         # stdin, so the ticket never appears in process listings or tracebacks.
+        if cmd[0] in ("probe", "send") and self.paths == ("ipv6",):
+            cmd = (cmd[0], "--ipv6-only", *cmd[1:])
         proc = await asyncio.create_subprocess_exec(
             *self.base,
             *cmd,
@@ -189,6 +191,11 @@ async def verify_delivery(sender, receiver, paths, *, retry=False):
     result = await sender.run("send", "--to", target, "--", *paths)
     check(result["peer"] == receiver.id, "Wrong delivery peer")
     receiver.check_path(result)
+    check(result["initial_path"] in (*receiver.paths, "unknown"), "Unexpected initial send path")
+    if retry:
+        check(result["payload_path"] is None, "Already delivered files had a payload path")
+    else:
+        check(result["payload_path"] in receiver.paths, "Unexpected first payload path")
     check(len(result["files"]) == len(paths), "Incomplete receipt list")
     total = 0
     for src, receipt in zip(paths, result["files"]):

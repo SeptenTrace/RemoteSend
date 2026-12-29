@@ -1,3 +1,4 @@
+use crate::path::Path;
 use crate::transfer::{Progress, Receipt};
 use anyhow::{Result, ensure};
 use iroh::{EndpointId, endpoint::Connection};
@@ -8,14 +9,6 @@ use std::{
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
-
-pub fn route(conn: &Connection) -> &'static str {
-    match conn.paths().iter().find(|path| path.is_selected()) {
-        Some(path) if path.is_ip() => "direct",
-        Some(path) if path.remote_addr().is_relay() => "relay",
-        _ => "unknown",
-    }
-}
 
 #[derive(Default)]
 pub struct Activity {
@@ -68,7 +61,7 @@ impl Job {
             key,
             (
                 json!({"peer":peer.to_string(),"direction":direction,"name":"",
-            "done":0,"total":0,"bytes_per_second":0,"route":"unknown","state":"active"}),
+            "done":0,"total":0,"bytes_per_second":0,"route":"unknown","path":"unknown","state":"active"}),
                 stop.clone(),
             ),
         );
@@ -100,21 +93,33 @@ impl Job {
             row["name"] = json!(name);
             row["done"] = json!(done);
             row["total"] = json!(total);
-            row["route"] = json!(route(&conn));
+            Path::selected(&conn).fields(row);
         })
     }
 
-    pub fn finish(mut self, outcome: &Result<Vec<Receipt>>, conn: Option<&Connection>) {
+    pub fn finish(
+        mut self,
+        outcome: &Result<Vec<Receipt>>,
+        conn: Option<&Connection>,
+        file_paths: &[Path],
+    ) {
         let mut guard = self.activity.lock().unwrap();
         self.finished = true;
         if let Some((mut row, _)) = guard.active.remove(&self.key) {
             if let Some(conn) = conn {
-                row["route"] = json!(route(conn));
+                Path::selected(conn).fields(&mut row);
             }
             match outcome {
                 Ok(files) => {
                     row["state"] = json!("complete");
-                    for file in files {
+                    // A long batch can switch from relay to direct between
+                    // files. Preserve the path at each individual receipt.
+                    for (idx, file) in files.iter().enumerate() {
+                        file_paths
+                            .get(idx)
+                            .copied()
+                            .unwrap_or_default()
+                            .fields(&mut row);
                         row["name"] = json!(file.name);
                         row["done"] = json!(file.size);
                         row["total"] = json!(file.size);
@@ -137,5 +142,35 @@ impl Drop for Job {
         if !self.finished {
             self.activity.lock().unwrap().active.remove(&self.key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_keeps_each_receipt_path_when_a_batch_upgrades() {
+        let activity = Arc::new(Mutex::new(Activity::default()));
+        let job = Job::begin(
+            &activity,
+            iroh::SecretKey::generate().public(),
+            "send",
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let files = ["one.png", "two.png"].map(|name| Receipt {
+            name: name.into(),
+            size: 1,
+            resumed: 0,
+            blake3: "test".into(),
+        });
+        job.finish(&Ok(files.into()), None, &[Path::Relay, Path::Ipv6]);
+        let activity = activity.lock().unwrap();
+        let rows = activity.list();
+        assert_eq!(rows[0]["name"], "two.png");
+        assert_eq!(rows[0]["path"], "ipv6");
+        assert_eq!(rows[1]["name"], "one.png");
+        assert_eq!(rows[1]["path"], "relay");
     }
 }

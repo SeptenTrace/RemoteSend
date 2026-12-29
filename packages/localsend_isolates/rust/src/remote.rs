@@ -88,6 +88,10 @@ async fn dispatch(node: &Node, op: &str, v: &Value) -> Result<Value> {
     let auto = v["auto_accept"].as_bool().unwrap_or(false);
     match op {
         "status" => Ok(node.status()),
+        "network_change" => {
+            node.network_change().await;
+            Ok(json!({}))
+        }
         "cancel_invite" => {
             node.cancel_invite();
             Ok(json!({}))
@@ -253,7 +257,10 @@ mod tests {
         assert_eq!(fresh["inbox"], restart["inbox"]);
         assert!(invite.await?.is_err());
         assert_eq!(fresh["inviting"], false);
+        command(json!({"op":"network_change"})).await?;
+        assert_eq!(command(json!({"op":"status"})).await?["id"], fresh["id"]);
         command(json!({"op":"stop"})).await?;
+        assert!(command(json!({"op":"network_change"})).await.is_err());
         command(json!({"op":"stop"})).await?;
         assert_eq!(command(json!({"op":"status"})).await?["running"], false);
         std::fs::remove_dir_all(dir)?;

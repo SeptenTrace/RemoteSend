@@ -21,6 +21,8 @@ pub(crate) struct Peer {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct State {
     pub port: u16,
+    #[serde(default)]
+    pub port_v6: u16,
     pub peers: BTreeMap<EndpointId, Peer>,
 }
 
@@ -178,6 +180,12 @@ impl Store {
         if let Ok(id) = selector.parse::<EndpointId>() {
             return peers.get(&id).cloned().context("device ID is not paired");
         }
+        // A malformed full ID supplied by an agent must never resolve to an
+        // alias, even if a paired device chose that exact text as its name.
+        ensure!(
+            !(selector.len() == 64 && selector.bytes().all(|b| b.is_ascii_hexdigit())),
+            "invalid device ID"
+        );
         let mut matches = peers.values().filter(|p| p.name == selector);
         let peer = matches.next().context("device is not paired")?;
         ensure!(

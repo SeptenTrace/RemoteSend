@@ -1,14 +1,16 @@
 //! One engine for the native app and the CLI. LAN protocol v2 remains separate.
 mod activity;
+mod path;
 mod store;
 pub mod transfer;
 mod wire;
-use activity::{Activity, Job, route};
+use activity::{Activity, Job};
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr,
     endpoint::{Connection, RecvStream, SendStream, presets},
 };
+use path::{Path, ipv6_hints, refreshed_addr, wait_direct};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -58,7 +60,7 @@ struct Access {
     invite: Option<Invite>,
     preparing_invite: CancellationToken,
     pending: HashMap<String, Request>,
-    seen: HashMap<EndpointId, (Instant, &'static str)>,
+    seen: HashMap<EndpointId, (Instant, Path)>,
 }
 /// A device's stored trust is necessary but never sufficient to enable uploads.
 /// Short-lived CLI commands explicitly select a narrower lifetime policy.
@@ -71,6 +73,7 @@ pub enum Incoming {
 
 pub struct Node {
     incoming: Incoming,
+    ipv6_only: bool,
     pub config: Config,
     ep: Endpoint,
     relays: RelayMode,
@@ -78,6 +81,7 @@ pub struct Node {
     activity: Arc<Mutex<Activity>>,
     stop: CancellationToken,
     workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    network_changed: tokio::sync::Notify,
 }
 
 impl Node {
@@ -86,9 +90,30 @@ impl Node {
     }
 
     pub async fn start_with_policy(
+        config: Config,
+        monitor: bool,
+        incoming: Incoming,
+    ) -> Result<Arc<Self>> {
+        Self::start_inner(config, monitor, incoming, false).await
+    }
+
+    /// A diagnostic sender with no IPv4 socket, public discovery or relay.
+    /// It can only reach stored IPv6 addresses for already paired receivers.
+    pub async fn start_ipv6_sender(mut config: Config) -> Result<Arc<Self>> {
+        ensure!(
+            !config.relay_only
+                && matches!(config.relay.as_deref(), None | Some("auto" | "off" | "")),
+            "IPv6-only is incompatible with a forced or custom relay"
+        );
+        config.relay = Some("off".into());
+        Self::start_inner(config, false, Incoming::Disabled, true).await
+    }
+
+    async fn start_inner(
         mut config: Config,
         monitor: bool,
         incoming: Incoming,
+        ipv6_only: bool,
     ) -> Result<Arc<Self>> {
         config.name = label(&config.name)?;
         ensure!(config.inbox.is_absolute(), "inbox must be an absolute path");
@@ -139,33 +164,68 @@ impl Node {
                     vec![ALPN.to_vec()]
                 })
                 .relay_mode(relays.clone());
-            if config.relay_only {
+            if config.relay_only || ipv6_only {
                 builder.clear_ip_transports()
             } else {
                 builder
             }
         };
-        // Reuse the UDP port across restarts so paired LAN peers can reconnect
-        // without relying on any external discovery service.
-        let ep = if db.state.port != 0 && !config.relay_only {
-            match builder()
-                .bind_addr(format!("0.0.0.0:{}", db.state.port).as_str())?
-                .bind()
-                .await
-            {
+        // Keep both families reachable at the ports advertised during pairing.
+        // An occupied port must not permanently disable the other family. The
+        // default builder uses an optional ephemeral IPv6 socket on v4-only hosts.
+        let v4 = db.state.port;
+        let v6 = db.state.port_v6;
+        let bind = |port4: u16, port6: u16| {
+            let mut b = builder();
+            if port4 != 0 && !ipv6_only {
+                b = b.bind_addr((std::net::Ipv4Addr::UNSPECIFIED, port4))?;
+            }
+            if port6 != 0 || ipv6_only {
+                b = b.bind_addr((std::net::Ipv6Addr::UNSPECIFIED, port6))?;
+            }
+            Ok::<_, anyhow::Error>(b)
+        };
+        let ep = if ipv6_only {
+            match bind(0, v6)?.bind().await {
                 Ok(ep) => ep,
+                Err(_) if v6 != 0 => bind(0, 0)?.bind().await?,
+                Err(e) => return Err(e.into()),
+            }
+        } else if config.relay_only || (v4, v6) == (0, 0) {
+            builder().bind().await?
+        } else {
+            match bind(v4, v6)?.bind().await {
+                Ok(ep) => ep,
+                Err(_) if v4 != 0 && v6 != 0 => {
+                    if let Ok(ep) = bind(v4, 0)?.bind().await {
+                        ep
+                    } else if let Ok(ep) = bind(0, v6)?.bind().await {
+                        ep
+                    } else {
+                        builder().bind().await?
+                    }
+                }
                 Err(_) => builder().bind().await?,
             }
-        } else {
-            builder().bind().await?
         };
-        if let Some(addr) = ep.bound_sockets().iter().find(|a| a.is_ipv4())
-            && addr.port() != db.state.port
-        {
-            db.update(|d| d.port = addr.port())?;
+        let sockets = ep.bound_sockets();
+        let port = sockets
+            .iter()
+            .find(|a| a.is_ipv4())
+            .map_or(v4, |a| a.port());
+        let port_v6 = sockets
+            .iter()
+            .find(|a| a.is_ipv6())
+            .map_or(v6, |a| a.port());
+        if (port, port_v6) != (v4, v6) {
+            db.update(|d| {
+                d.port = port;
+                d.port_v6 = port_v6;
+            })?;
         }
         let node = Arc::new(Self {
             incoming,
+            ipv6_only,
             config,
             ep,
             relays,
@@ -179,6 +239,7 @@ impl Node {
             activity: Arc::default(),
             stop: CancellationToken::new(),
             workers: Mutex::default(),
+            network_changed: tokio::sync::Notify::new(),
         });
         if incoming != Incoming::Disabled {
             node.workers
@@ -198,6 +259,13 @@ impl Node {
     pub fn id(&self) -> EndpointId {
         self.ep.id()
     }
+    /// Android notifies us explicitly on Wi-Fi / mobile transitions. Preserve
+    /// trust and ongoing transfers, then recheck reachability on the new network.
+    pub async fn network_change(&self) {
+        self.ep.network_change().await;
+        self.network_changed.notify_one();
+    }
+
     pub async fn close(&self) {
         self.stop.cancel();
         {
@@ -219,17 +287,24 @@ impl Node {
         addr.addrs.retain(|a| match a {
             TransportAddr::Relay(url) => allowed.contains(url),
             TransportAddr::Ip(sa) => {
+                let ip = sa.ip().to_canonical();
                 !self.config.relay_only
+                    && (!self.ipv6_only || ip.is_ipv6())
                     && sa.port() != 0
-                    && !sa.ip().is_unspecified()
-                    && !sa.ip().is_multicast()
-                    && !sa.ip().is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_loopback()
+                    && !matches!(ip, std::net::IpAddr::V6(v6) if v6.is_unicast_link_local())
             }
             _ => false,
         });
         if let RelayMode::Custom(map) = &self.relays {
             for url in map.urls::<Vec<_>>() {
                 addr = addr.with_relay_url(url);
+                if addr.addrs.len() > 32 {
+                    let ip = addr.ip_addrs().next().copied().context("too many relays")?;
+                    addr.addrs.remove(&TransportAddr::Ip(ip));
+                }
             }
         }
         Ok(addr)
@@ -314,6 +389,10 @@ impl Node {
 
     async fn connect(&self, addr: EndpointAddr) -> Result<Connection> {
         let addr = self.clean(addr)?;
+        ensure!(
+            !self.ipv6_only || !addr.is_empty(),
+            "no paired IPv6 address available"
+        );
         let conn = timeout(CONNECT, self.ep.connect(addr, ALPN))
             .await
             .context("device did not answer")??;
@@ -327,6 +406,15 @@ impl Node {
         deadline: Duration,
     ) -> Result<(Connection, SendStream, RecvStream, Reply)> {
         let conn = self.connect(addr).await?;
+        self.request_on(conn, hello, deadline).await
+    }
+
+    async fn request_on(
+        &self,
+        conn: Connection,
+        hello: Hello,
+        deadline: Duration,
+    ) -> Result<(Connection, SendStream, RecvStream, Reply)> {
         let (mut tx, mut rx) = timeout(CONTROL, conn.open_bi())
             .await
             .context("timed out opening control stream")??;
@@ -338,7 +426,11 @@ impl Node {
             !matches!(reply, Reply::Denied),
             "request denied or invitation expired"
         );
-        self.mark(&conn);
+        let advertised = match (&hello, &reply) {
+            (Hello::Ping { refresh_ipv6: true }, Reply::Ok { ipv6 }) => ipv6.as_slice(),
+            _ => &[],
+        };
+        self.observe(&conn, advertised);
         Ok((conn, tx, rx, reply))
     }
 
@@ -371,16 +463,40 @@ impl Node {
         };
         let mut a = self.access.lock().unwrap();
         Self::remember(&mut a, peer)?;
-        a.seen.insert(id, (Instant::now(), route(&conn)));
+        let path = Path::selected(&conn);
+        a.seen.insert(id, (Instant::now(), path));
         let _ = tx.finish();
-        Ok(json!({"id":id.to_string(),"name":name,"route":route(&conn)}))
+        Ok(json!({"id":id.to_string(),"name":name,"route":path.route(),"path":path}))
     }
 
     fn mark(&self, conn: &Connection) {
-        let mut a = self.access.lock().unwrap();
+        self.observe(conn, &[]);
+    }
+
+    fn observe(&self, conn: &Connection, advertised: &[std::net::SocketAddrV6]) {
         let id = conn.remote_id();
-        if a.db.state.peers.contains_key(&id) {
-            a.seen.insert(id, (Instant::now(), route(conn)));
+        let mut a = self.access.lock().unwrap();
+        let Some(peer) = a.db.state.peers.get(&id) else {
+            return;
+        };
+        let selected =
+            conn.paths()
+                .iter()
+                .find(|p| p.is_selected())
+                .and_then(|p| match p.remote_addr() {
+                    TransportAddr::Ip(std::net::SocketAddr::V6(sa)) => Some(*sa),
+                    _ => None,
+                });
+        if let Some(next) = refreshed_addr(&peer.addr, selected, advertised) {
+            // Failure to cache a hint cannot invalidate a verified receipt.
+            let _ = a.db.update(|d| d.peers.get_mut(&id).unwrap().addr = next);
+        }
+        a.seen.insert(id, (Instant::now(), Path::selected(conn)));
+    }
+
+    fn ping(&self) -> Hello {
+        Hello::Ping {
+            refresh_ipv6: !self.config.relay_only,
         }
     }
 
@@ -388,8 +504,9 @@ impl Node {
         let a = self.access.lock().unwrap();
         let peers=a.db.state.peers.iter().map(|(id,p)|{
             let seen=a.seen.get(id).filter(|(at,_)|at.elapsed()<Duration::from_secs(55));
+            let path = seen.map(|(_,path)| *path).unwrap_or_default();
             json!({"id":id.to_string(),"name":p.name,"auto_accept":p.auto_accept,"online":seen.is_some(),
-                "route":seen.map_or("unknown",|(_,r)|r)})
+                "route":path.route(),"path":path})
         }).collect::<Vec<_>>();
         let pending = a
             .pending
@@ -492,13 +609,15 @@ impl Node {
         &self,
         addr: EndpointAddr,
         summary: Summary,
-    ) -> Result<(Connection, SendStream, RecvStream)> {
+    ) -> Result<(Connection, SendStream, RecvStream, Path)> {
         let mut backoff = 1;
         let start = Instant::now();
         loop {
+            let conn = self.connect(addr.clone()).await?;
+            let initial = Path::selected(&conn);
             let (conn, mut tx, rx, reply) = self
-                .request(
-                    addr.clone(),
+                .request_on(
+                    conn,
                     Hello::Send {
                         summary: summary.clone(),
                     },
@@ -506,7 +625,7 @@ impl Node {
                 )
                 .await?;
             match reply {
-                Reply::Ok => return Ok((conn, tx, rx)),
+                Reply::Ok { .. } => return Ok((conn, tx, rx, initial)),
                 Reply::Busy if start.elapsed() < Duration::from_secs(60) => {
                     let _ = tx.finish();
                     drop((conn, rx, tx));
@@ -519,39 +638,75 @@ impl Node {
         }
     }
 
+    /// Observe a single paired connection without requesting a transfer. Send
+    /// Ping after the wait so even older receivers keep the connection open.
+    pub async fn probe(&self, peer: &str, wait: Duration) -> Result<Value> {
+        ensure!(
+            wait <= Duration::from_secs(8),
+            "probe wait exceeds control budget"
+        );
+        let addr = self.access.lock().unwrap().db.resolve(peer)?.addr;
+        let start = Instant::now();
+        let conn = self.connect(addr).await?;
+        let initial = Path::selected(&conn);
+        if !self.config.relay_only {
+            wait_direct(&conn, wait).await;
+        }
+        let (conn, mut tx, _, reply) = self.request_on(conn, self.ping(), CONTROL).await?;
+        ensure!(
+            matches!(reply, Reply::Ok { .. }),
+            "unexpected probe response"
+        );
+        let path = Path::selected(&conn);
+        let _ = tx.finish();
+        Ok(
+            json!({"peer":conn.remote_id().to_string(),"route":path.route(),"path":path,
+            "initial_path":initial,"elapsed_ms":start.elapsed().as_millis()}),
+        )
+    }
+
     pub async fn send(&self, peer: &str, paths: &[PathBuf]) -> Result<Value> {
         let addr = self.access.lock().unwrap().db.resolve(peer)?.addr;
         let summary = Summary::inspect(paths).await?;
+        let budget = if self.config.relay_only {
+            Duration::ZERO
+        } else if summary.bytes >= 4 * 1024 * 1024 {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_millis(2500)
+        };
         let job = self.job(addr.id, "send")?;
         let result = tokio::select! {
             biased;
             _=job.stop.cancelled()=>Err(anyhow::anyhow!("transfer cancelled")),
             result=self.open_upload(addr,summary)=>result,
         };
-        let (conn, mut tx, mut rx) = match result {
+        let (conn, mut tx, mut rx, initial) = match result {
             Ok(streams) => streams,
             Err(error) => {
-                job.finish(&Err(anyhow::anyhow!("{error:#}")), None);
+                job.finish(&Err(anyhow::anyhow!("{error:#}")), None, &[]);
                 return Err(error);
             }
         };
-        // Let Iroh select a direct path before the first payload where possible.
-        if !self.config.relay_only && route(&conn) == "relay" {
-            let _ = timeout(
-                Duration::from_millis(900),
-                conn.paths_stream().wait_any(|p| p.is_ip()),
-            )
-            .await;
-        }
+        let start = Instant::now();
+        let mut payload_path = None;
+        let mut file_paths = Vec::new();
+        let ready = async {
+            wait_direct(&conn, budget.saturating_sub(start.elapsed())).await;
+            payload_path = Some(Path::selected(&conn));
+        };
         let outcome = tokio::select! {
             biased;
             _=job.stop.cancelled()=>Err(anyhow::anyhow!("transfer cancelled")),
-            result=transfer::send(&mut rx,&mut tx,paths,job.progress(&conn))=>result,
+            result=transfer::send_when_ready(&mut rx, &mut tx, paths, job.progress(&conn), ready, || file_paths.push(Path::selected(&conn)))=>result,
         };
+        let path = Path::selected(&conn);
         let _ = tx.finish();
         self.mark(&conn);
-        job.finish(&outcome, Some(&conn));
-        Ok(json!({"peer":conn.remote_id().to_string(),"route":route(&conn),"files":outcome?}))
+        job.finish(&outcome, Some(&conn), &file_paths);
+        Ok(
+            json!({"peer":conn.remote_id().to_string(),"route":path.route(),"path":path,"initial_path":initial,"payload_path":payload_path,"files":outcome?}),
+        )
     }
 
     async fn handle(&self, conn: Connection) -> Result<()> {
@@ -570,9 +725,14 @@ impl Node {
                     Reply::Denied
                 }
             }
-            Hello::Ping => {
+            Hello::Ping { refresh_ipv6 } => {
                 if self.access.lock().unwrap().db.state.peers.contains_key(&id) {
-                    Reply::Ok
+                    let ipv6 = if refresh_ipv6 && !self.config.relay_only {
+                        ipv6_hints(&self.ep.addr())
+                    } else {
+                        Vec::new()
+                    };
+                    Reply::Ok { ipv6 }
                 } else {
                     Reply::Denied
                 }
@@ -586,7 +746,7 @@ impl Node {
                     Reply::Denied
                 } else if let Ok(slot) = self.job(id, "receive") {
                     job = Some((slot, summary));
-                    Reply::Ok
+                    Reply::Ok { ipv6: Vec::new() }
                 } else {
                     Reply::Denied
                 }
@@ -598,12 +758,13 @@ impl Node {
         timeout(CONTROL, wire::write(&mut tx, &reply)).await??;
         if let Some((job, summary)) = job {
             let peer = id.to_string();
+            let mut file_paths = Vec::new();
             let outcome = tokio::select! {
                 biased;
                 _=job.stop.cancelled()=>Err(anyhow::anyhow!("transfer cancelled")),
-                result=transfer::receive_checked(&mut rx,&mut tx,&self.config.inbox,&peer,job.progress(&conn),Some(&summary))=>result,
+                result=transfer::receive_checked(&mut rx,&mut tx,&self.config.inbox,&peer,job.progress(&conn),Some(&summary), || file_paths.push(Path::selected(&conn)))=>result,
             };
-            job.finish(&outcome, Some(&conn));
+            job.finish(&outcome, Some(&conn), &file_paths);
             self.mark(&conn);
         }
         tx.finish()?;
@@ -633,23 +794,28 @@ impl Node {
     }
 
     pub async fn refresh(self: &Arc<Self>) {
+        self.refresh_until(self.stop.clone()).await;
+    }
+
+    async fn refresh_until(self: &Arc<Self>, cancel: CancellationToken) {
         let peers = self.access.lock().unwrap().db.state.peers.clone();
         let mut pending = JoinSet::new();
         for (id, p) in peers {
             if pending.len() >= 8 {
                 pending.join_next().await;
             }
-            if self.stop.is_cancelled() {
+            if cancel.is_cancelled() {
                 break;
             }
             let node = self.clone();
+            let cancel = cancel.clone();
             pending.spawn(async move {
                 let when = Instant::now();
                 let reply = tokio::select! {
-                    _ = node.stop.cancelled() => return,
-                    result = node.request(p.addr, Hello::Ping, CONTROL) => result,
+                    _ = cancel.cancelled() => return,
+                    result = node.request(p.addr, node.ping(), CONTROL) => result,
                 };
-                if let Ok((conn, mut tx, _, Reply::Ok)) = reply {
+                if let Ok((conn, mut tx, _, Reply::Ok { .. })) = reply {
                     let _ = tx.finish();
                     node.mark(&conn);
                 } else {
@@ -664,12 +830,28 @@ impl Node {
     }
     async fn monitor(self: Arc<Self>) {
         loop {
-            // Drain the refresh JoinSet on shutdown so no detached probe can
-            // retain this profile's file lock after close() returns.
-            self.refresh().await;
+            // Stop stale probes promptly on handover. Always drain their JoinSet
+            // before starting a new round or releasing the profile lock.
+            let cancel = self.stop.child_token();
+            let refresh = self.refresh_until(cancel.clone());
+            tokio::pin!(refresh);
             tokio::select! {
-                _=self.stop.cancelled()=>break,
-                _=sleep(Duration::from_secs(20))=>{},
+                _ = self.network_changed.notified() => {
+                    cancel.cancel();
+                    refresh.await;
+                }
+                _ = &mut refresh => {
+                    tokio::select! {
+                        _ = self.stop.cancelled() => break,
+                        _ = sleep(Duration::from_secs(20)) => continue,
+                        _ = self.network_changed.notified() => {},
+                    }
+                }
+            }
+            // Give the native network monitor time to coalesce route events.
+            tokio::select! {
+                _ = self.stop.cancelled() => break,
+                _ = sleep(Duration::from_millis(500)) => {},
             }
         }
     }
@@ -679,6 +861,107 @@ impl Node {
 mod tests {
     use super::*;
     use iroh::endpoint::QuicTransportConfig;
+
+    fn test_config(dir: &tempfile::TempDir) -> Config {
+        Config {
+            home: dir.path().join("profile"),
+            inbox: dir.path().join("inbox"),
+            name: "sender".into(),
+            relay: Some("off".into()),
+            relay_only: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_migration_and_port_conflict_preserve_the_other_family() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = test_config(&dir);
+        let (mut db, key) = Store::open(&config.home)?;
+        db.update(|_| {})?;
+        drop(db);
+        std::fs::write(
+            config.home.join("devices.json"),
+            br#"{"port":0,"peers":{}}"#,
+        )?;
+        let run = || Node::start_with_policy(config.clone(), false, Incoming::Disabled);
+        let ports = |node: &Node| {
+            let a = node.access.lock().unwrap();
+            (a.db.state.port, a.db.state.port_v6)
+        };
+        let first = run().await?;
+        assert_eq!(first.id(), key.public());
+        let old = ports(&first);
+        assert_ne!(old.0, 0);
+        first.close().await;
+        drop(first);
+        let second = run().await?;
+        assert_eq!(ports(&second), old);
+        second.close().await;
+        drop(second);
+        if old.1 != 0 {
+            let _busy = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, old.1))?;
+            let third = run().await?;
+            let fresh = ports(&third);
+            assert_eq!(fresh.0, old.0);
+            assert_ne!(fresh.1, old.1);
+            assert_ne!(fresh.1, 0);
+            assert_eq!(third.id(), key.public());
+            third.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn strict_sender_rejects_incompatible_configs_and_filters_ipv4() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = test_config(&dir);
+        config.relay_only = true;
+        assert!(Node::start_ipv6_sender(config.clone()).await.is_err());
+        config.relay_only = false;
+        config.relay = Some("https://example.org".into());
+        assert!(Node::start_ipv6_sender(config.clone()).await.is_err());
+        if std::net::UdpSocket::bind("[::]:0").is_err() {
+            return Ok(());
+        }
+        config.relay = None;
+        let node = Node::start_ipv6_sender(config).await?;
+        assert_eq!(node.ep.bound_sockets().len(), 1);
+        assert!(node.ep.bound_sockets()[0].is_ipv6());
+        let peer = EndpointAddr::new(iroh::SecretKey::generate().public())
+            .with_ip_addr("192.0.2.1:42".parse()?)
+            .with_ip_addr("[::ffff:192.0.2.1]:42".parse()?)
+            .with_relay_url("https://example.org".parse()?);
+        assert!(node.clean(peer.clone())?.is_empty());
+        assert!(
+            node.connect(peer)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("no paired IPv6")
+        );
+        node.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn custom_relay_keeps_a_full_set_of_hints_reusable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = test_config(&dir);
+        config.relay = Some("https://127.0.0.1:1".into());
+        let node = Node::start_with_policy(config, false, Incoming::Disabled).await?;
+        let mut addr = EndpointAddr::new(iroh::SecretKey::generate().public());
+        for i in 1..=32 {
+            addr = addr.with_ip_addr(format!("192.0.2.{i}:42").parse()?);
+        }
+        let clean = node.clean(addr)?;
+        assert_eq!(clean.addrs.len(), 32);
+        assert_eq!(clean.relay_urls().count(), 1);
+        assert_eq!(node.clean(clean.clone())?, clean);
+        let mapped = EndpointAddr::new(clean.id).with_ip_addr("[::ffff:127.0.0.1]:123".parse()?);
+        assert_eq!(node.clean(mapped)?.ip_addrs().count(), 0);
+        node.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn peer_without_stream_credit_cannot_stall_control_requests() -> Result<()> {
@@ -713,7 +996,7 @@ mod tests {
         });
         let result = timeout(
             CONTROL + Duration::from_secs(5),
-            client.request(addr, Hello::Ping, CONTROL),
+            client.request(addr, client.ping(), CONTROL),
         )
         .await?;
         let error = result

@@ -59,10 +59,24 @@ enum Cmd {
     },
     /// Probe paired devices and print their online status
     Devices,
+    /// Observe the selected path to a single paired peer without sending files
+    Probe {
+        #[arg(long)]
+        to: String,
+        /// Extra seconds to allow a relay connection to upgrade to direct UDP
+        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u64).range(1..=8))]
+        wait: u64,
+        /// Use only paired IPv6 addresses, with no relay, discovery or IPv4
+        #[arg(long)]
+        ipv6_only: bool,
+    },
     /// Send one or more files and wait for verified receipts
     Send {
         #[arg(long)]
         to: String,
+        /// Require a direct IPv6 path. Fail instead of falling back.
+        #[arg(long)]
+        ipv6_only: bool,
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
@@ -182,7 +196,8 @@ async fn run(args: &Args, node: &Arc<Node>) -> Result<()> {
             node.refresh().await;
             node.status()
         }
-        Cmd::Send { to, files } => {
+        Cmd::Probe { to, wait, .. } => node.probe(to, Duration::from_secs(*wait)).await?,
+        Cmd::Send { to, files, .. } => {
             let start = Instant::now();
             let mut result = node.send(to, files).await?;
             let bytes: u64 = result["files"]
@@ -240,7 +255,20 @@ async fn execute(args: &Args) -> Result<()> {
         Cmd::Invite { .. } => Incoming::PairingOnly,
         _ => Incoming::Disabled,
     };
-    let node = Node::start_with_policy(config, false, incoming).await?;
+    let node = if matches!(
+        args.cmd,
+        Cmd::Probe {
+            ipv6_only: true,
+            ..
+        } | Cmd::Send {
+            ipv6_only: true,
+            ..
+        }
+    ) {
+        Node::start_ipv6_sender(config).await?
+    } else {
+        Node::start_with_policy(config, false, incoming).await?
+    };
     let outcome = run(args, &node).await;
     node.close().await;
     outcome

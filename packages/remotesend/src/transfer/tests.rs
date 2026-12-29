@@ -441,6 +441,7 @@ async fn changed_consent_limits_are_rejected_before_writing() {
                 PEER,
                 progress(),
                 Some(&approved),
+                || panic!("rejected batch cannot have receipts"),
             ),
         )
         .await
