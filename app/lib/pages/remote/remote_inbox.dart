@@ -8,8 +8,10 @@ import 'package:localsend_app/util/ui/snackbar.dart';
 import 'package:localsend_isolates/util/file_path_helper.dart';
 import 'package:path/path.dart' as path;
 
+bool _reserved(String name) => name == '.' || name == '..' || name.toLowerCase() == '.remotesend-v1';
+
 Future<bool> isReceivedFile(String inbox, String name) async {
-  if (name.isEmpty || name.startsWith('.') || name.contains('/') || name.contains('\\') || path.isAbsolute(name)) return false;
+  if (name.isEmpty || _reserved(name) || name.contains('/') || name.contains('\\') || path.isAbsolute(name)) return false;
   final file = path.join(inbox, name);
   return path.isWithin(inbox, file) && await FileSystemEntity.type(file, followLinks: false) == FileSystemEntityType.file;
 }
@@ -34,7 +36,7 @@ Future<List<String>> _load(String inbox) async {
   final files = <String>[];
   await for (final entry in directory.list(followLinks: false)) {
     final name = path.basename(entry.path);
-    if (entry is File && !name.startsWith('.')) files.add(name);
+    if (entry is File && !_reserved(name)) files.add(name);
   }
   files.sort();
   return files;
