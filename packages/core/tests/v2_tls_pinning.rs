@@ -567,3 +567,91 @@ async fn test_prepare_upload_rejected_when_claim_disagrees_with_cert() {
         .await
         .expect("a lowercase claim of the own fingerprint should be accepted");
 }
+
+/// Exercise the wire format used by pre-Rust LocalSend (v1.17, protocol 2.1)
+/// without our current DTOs silently changing both ends of the test.
+#[tokio::test]
+async fn legacy_dart_peer_can_probe_register_and_upload_over_mtls() {
+    let receiver = generate_identity();
+    let sender = generate_identity();
+    let server = start_tls_server(&receiver).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        // LocalSend certs have no DNS names. Only trust this test server.
+        .tls_certs_only([reqwest::Certificate::from_pem(receiver.cert.as_bytes()).unwrap()])
+        .tls_danger_accept_invalid_hostnames(true)
+        .identity(
+            reqwest::Identity::from_pem(
+                format!("{}\n{}", sender.cert, sender.private_key).as_bytes(),
+            )
+            .unwrap(),
+        )
+        .build()
+        .unwrap();
+    let base = format!("https://127.0.0.1:{}/api/localsend", server.port);
+    let info = serde_json::json!({
+        "alias": "Legacy phone", "version": "2.1", "deviceModel": null,
+        "deviceType": "mobile", "fingerprint": sender.fingerprint,
+        "port": 53317, "protocol": "https", "download": false
+    });
+    let probe = client.get(format!("{base}/v1/info?fingerprint={}", sender.fingerprint));
+    let register = client.post(format!("{base}/v2/register")).json(&info);
+    for request in [probe, register] {
+        let reply = request
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(reply["fingerprint"], receiver.fingerprint);
+        assert_eq!(reply["version"], "2.2");
+    }
+    let content = b"\x00legacy\xffpayload\r\n";
+    let offer = serde_json::json!({
+        "info": info, "files": {"legacy": {
+            "id": "legacy", "fileName": "fixture.bin", "size": content.len(),
+            "fileType": "application/octet-stream"
+        }}
+    });
+    let reply = client
+        .post(format!("{base}/v2/prepare-upload"))
+        .json(&offer)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("sessionId", reply["sessionId"].as_str().unwrap())
+        .append_pair("fileId", "legacy")
+        .append_pair("token", reply["files"]["legacy"].as_str().unwrap())
+        .finish();
+    client
+        .post(format!("{base}/v2/upload?{query}"))
+        .body(content.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        server.registers.lock().await.as_slice(),
+        std::slice::from_ref(&sender.fingerprint)
+    );
+    assert_eq!(
+        *server.sender_fingerprints.lock().await,
+        [Some(sender.fingerprint)]
+    );
+    assert_eq!(
+        *server.received.lock().await,
+        [("legacy".into(), content.to_vec())]
+    );
+}
