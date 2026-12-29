@@ -62,6 +62,9 @@ class DiscoveryService {
     });
 
     while (true) {
+      // The addresses can change while Rust is binding sockets. Record a
+      // restart from the beginning of each attempt, including a failed one.
+      _retryCompleter = Completer();
       final syncState = _ref.read(syncProvider);
 
       final RsDiscovery discovery;
@@ -84,8 +87,7 @@ class DiscoveryService {
         );
       } catch (e) {
         _logger.warning('Could not start discovery (group: ${syncState.multicastGroup}, port: ${syncState.port})', e);
-        // Wait for the next restart request instead of hot-looping
-        _retryCompleter = Completer();
+        // Wait for the next restart request instead of hot-looping.
         await _retryCompleter.future;
         continue;
       }
@@ -99,6 +101,11 @@ class DiscoveryService {
         await discovery.setAnswerAnnouncements(answer: false);
       }
 
+      if (_retryCompleter.isCompleted) {
+        // Never announce a stale port or interface after a raced restart.
+        await discovery.stop();
+        continue;
+      }
       _discovery = discovery;
 
       // Tell everyone in the network that I am online.
@@ -130,11 +137,12 @@ class DiscoveryService {
   void restartListener() {
     final discovery = _discovery;
     if (discovery != null) {
+      if (_restartRequested) return;
       // Ends the listen stream, which makes [startListener] rebind.
       _restartRequested = true;
       unawaited(discovery.stop());
     } else if (!_retryCompleter.isCompleted) {
-      // Starting failed previously; let [startListener] try again.
+      // Starting is still in progress or failed. Try again with current settings.
       _retryCompleter.complete();
     }
   }

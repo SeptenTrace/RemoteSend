@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:localsend_app/model/state/network_state.dart';
 import 'package:localsend_app/provider/settings_provider.dart';
 import 'package:localsend_app/util/native/platform_check.dart';
+import 'package:localsend_isolates/isolate.dart';
 import 'package:localsend_isolates/util/network_interfaces.dart';
 import 'package:logging/logging.dart';
 import 'package:network_info_plus/network_info_plus.dart' as plugin;
@@ -13,11 +14,21 @@ import 'package:refena_flutter/refena_flutter.dart';
 
 final _logger = Logger('NetworkInfo');
 
-final localIpProvider = ReduxProvider<LocalIpService, NetworkState>((ref) {
-  return LocalIpService(
-    ref.notifier(settingsProvider),
-  );
-});
+final localIpProvider = ReduxProvider<LocalIpService, NetworkState>(
+  (ref) => LocalIpService(ref.notifier(settingsProvider)),
+  onChanged: (previous, next, ref) {
+    // Memberships and the outbound multicast interface belong to the old
+    // addresses. A Wi-Fi change need not cause any error on those sockets.
+    if (discoveryInterfacesChanged(previous, next) && ref.read(parentIsolateProvider).discovery != null) {
+      ref.redux(parentIsolateProvider).dispatch(IsolateDiscoveryRestartAction());
+    }
+  },
+);
+
+@visibleForTesting
+bool discoveryInterfacesChanged(NetworkState previous, NetworkState next) {
+  return previous.initialized && next.initialized && !const SetEquality<String>().equals(previous.localIps.toSet(), next.localIps.toSet());
+}
 
 StreamSubscription? _subscription;
 
@@ -101,13 +112,15 @@ Future<List<String>> _getIp({
           .where((ip) => !ip.contains(':')) // ignore IPv6 for now
           .toList();
 
-  final addresses = rankIpAddresses(nativeResult, ip);
+  final addresses = rankIpAddresses(nativeResult, ip, interfacesFiltered: whitelist != null || (blacklist?.isNotEmpty ?? false));
   _logger.info('Network state: $addresses');
   return addresses;
 }
 
-List<String> rankIpAddresses(List<String> nativeResult, String? thirdPartyResult) {
-  if (thirdPartyResult == null) {
+List<String> rankIpAddresses(List<String> nativeResult, String? thirdPartyResult, {bool interfacesFiltered = false}) {
+  // NetworkInfo does not apply the interface whitelist/blacklist. A preferred
+  // address may reorder allowed subnets but must not add an excluded one back.
+  if (thirdPartyResult == null || (interfacesFiltered && !nativeResult.contains(thirdPartyResult))) {
     // only take the list
     return nativeResult._rankIpAddresses(null);
   } else if (nativeResult.isEmpty) {
