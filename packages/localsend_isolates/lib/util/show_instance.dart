@@ -48,7 +48,13 @@ Future<bool> notifyRunningInstance({
       },
     );
 
+    // In plaintext mode this is only a collision check, not authentication.
+    // In particular, a co-installed LocalSend might own a custom shared port.
+    if (!https && !await _matchesHttpProfile(client, port, securityContext.certificateHash).timeout(responseTimeout)) {
+      return false;
+    }
     final request = await client.postUrl(uri);
+    request.followRedirects = false;
     request.headers.contentType = ContentType.json;
     request.write(jsonEncode({'args': args}));
     final response = await request.close().timeout(responseTimeout);
@@ -90,4 +96,21 @@ SecurityContext _clientContext(StoredSecurityContext securityContext) {
   return SecurityContext(withTrustedRoots: false)
     ..useCertificateChainBytes(utf8.encode(securityContext.certificate))
     ..usePrivateKeyBytes(utf8.encode(securityContext.privateKey));
+}
+
+/// Look up the public device fingerprint before sharing any paths or tokens.
+/// Bound the reply since the process listening here may be unrelated.
+Future<bool> _matchesHttpProfile(HttpClient client, int port, String expected) async {
+  if (expected.isEmpty) return false;
+  final request = await client.getUrl(Uri(scheme: 'http', host: '127.0.0.1', port: port, path: ApiRoute.info.v2));
+  request.followRedirects = false;
+  final response = await request.close();
+  if (response.statusCode != HttpStatus.ok) return false;
+  final body = <int>[];
+  await for (final chunk in response) {
+    if (body.length + chunk.length > 16 * 1024) return false;
+    body.addAll(chunk);
+  }
+  final info = jsonDecode(utf8.decode(body));
+  return info is Map && info['fingerprint'] == expected;
 }

@@ -188,6 +188,35 @@ void main() {
     expect(handedOver, isFalse);
   });
 
+  for (final matches in [false, true]) {
+    test('plaintext handover checks the profile before sending paths (matches: $matches)', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final requests = <String>[];
+      final bodies = <String>[];
+      server.listen((request) async {
+        requests.add('${request.method} ${request.uri}');
+        bodies.add(await utf8.decodeStream(request));
+        if (request.uri.path == '/api/localsend/v2/info') {
+          request.response.write(jsonEncode({'fingerprint': matches ? 'our-profile' : 'another-app'}));
+        }
+        await request.response.close();
+      });
+
+      final handedOver = await notifyRunningInstance(
+        securityContext: const StoredSecurityContext(privateKey: '', publicKey: '', certificate: '', certificateHash: 'our-profile'),
+        port: server.port,
+        https: false,
+        showToken: _token,
+        args: const ['private.txt'],
+      );
+
+      expect(handedOver, matches);
+      expect(requests, ['GET /api/localsend/v2/info', if (matches) 'POST /api/localsend/v2/show?token=$_token']);
+      expect(bodies, ['', if (matches) '{"args":["private.txt"]}']);
+    });
+  }
+
   test('reports no running instance when nothing listens', () async {
     if (!_findDylib().existsSync()) {
       markTestSkipped('Rust dylib not built (cargo build -p rust_lib_localsend_app)');
