@@ -68,12 +68,12 @@ void main() {
 
   /// Serves the `show` endpoint like a running instance would, over TLS with
   /// client certificates requested, and answers with [statusCode].
-  Future<(HttpServer, _Received)> startStub({int statusCode = 200}) async {
+  Future<(HttpServer, _Received)> startStub({int statusCode = 200, String? trustedClient}) async {
     final context = SecurityContext(withTrustedRoots: false)
       ..useCertificateChainBytes(utf8.encode(identity.certificate))
       ..usePrivateKeyBytes(utf8.encode(identity.privateKey))
       // The client presents this same self-signed identity.
-      ..setTrustedCertificatesBytes(utf8.encode(identity.certificate));
+      ..setTrustedCertificatesBytes(utf8.encode(trustedClient ?? identity.certificate));
 
     final server = await HttpServer.bindSecure(
       InternetAddress.loopbackIPv4,
@@ -139,6 +139,32 @@ void main() {
       isNotNull,
       reason: 'the device certificate must be presented, the server requires one',
     );
+  });
+
+  test('a different TLS identity on the port never sees arguments or token', () async {
+    if (!_findDylib().existsSync()) {
+      markTestSkipped('Rust dylib not built (cargo build -p rust_lib_localsend_app)');
+      return;
+    }
+    final other = await generateSecurityContext();
+    final (server, received) = await startStub(trustedClient: other.certificate);
+    addTearDown(() => server.close(force: true));
+    final handedOver = await notifyRunningInstance(
+      securityContext: StoredSecurityContext(
+        privateKey: other.privateKey,
+        publicKey: other.publicKey,
+        certificate: other.certificate,
+        certificateHash: other.certificateHash,
+      ),
+      port: server.port,
+      https: true,
+      showToken: _token,
+      args: const ['secret.txt'],
+    );
+    expect(handedOver, isFalse);
+    expect(received.path, isNull);
+    expect(received.token, isNull);
+    expect(received.body, isNull);
   });
 
   test('does not exit when the running instance rejects the request', () async {

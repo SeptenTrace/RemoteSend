@@ -128,6 +128,7 @@ pub enum DiscoveryEvent {
 
 struct DiscoveryState {
     device: MulticastDevice,
+    multicast_port: u16,
     identity: DeviceIdentity,
     timeout: Duration,
     store: DeviceStore,
@@ -375,8 +376,9 @@ impl DiscoveryHandle {
     }
 
     /// Scans the `/24` subnet of the local interface address `interface_ip`
-    /// by sending every other host a register request,
-    /// for networks that do not carry multicast.
+    /// by sending every other host a register request. When our HTTP and UDP
+    /// ports differ, scans for our own HTTP port also check the shared port
+    /// for LocalSend peers. Explicit scans of other ports remain single-port.
     ///
     /// At most one scan runs per interface: a call for an address that is
     /// still being scanned returns an empty list immediately.
@@ -398,13 +400,20 @@ impl DiscoveryHandle {
         let base = interface_ip.octets();
 
         let state = &self.state;
+        let shared_port = (port == state.device.port && port != state.multicast_port)
+            .then_some(state.multicast_port);
         let client = &client;
         let found = futures_util::stream::iter(
             (0..=255u8)
                 .map(|host| Ipv4Addr::new(base[0], base[1], base[2], host))
-                .filter(|ip| *ip != interface_ip),
+                .filter(|ip| *ip != interface_ip)
+                .flat_map(|ip| {
+                    std::iter::once(port)
+                        .chain(shared_port)
+                        .map(move |port| (ip, port))
+                }),
         )
-        .map(|ip| async move {
+        .map(|(ip, port)| async move {
             state
                 .probe(client, &ip.to_string(), port, protocol)
                 .await
@@ -569,6 +578,7 @@ pub async fn start(config: DiscoveryConfig, stop_rx: oneshot::Receiver<()>) -> D
 
     let state = Arc::new(DiscoveryState {
         device: config.device,
+        multicast_port: config.port,
         identity: config.identity,
         timeout: config.timeout,
         store: DeviceStore::new(),

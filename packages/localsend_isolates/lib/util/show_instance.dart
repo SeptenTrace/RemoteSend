@@ -28,9 +28,12 @@ Future<bool> notifyRunningInstance({
 }) async {
   final client = HttpClient(context: https ? _clientContext(securityContext) : null);
   client.connectionTimeout = connectionTimeout;
+  client.findProxy = (_) => 'DIRECT';
 
-  // The peer is this device itself; its certificate is self-signed by design.
-  client.badCertificateCallback = (cert, host, port) => true;
+  // A different process (including a co-installed LocalSend) might own a
+  // custom port. Only hand paths and the show token to our own certificate.
+  final ownCertificate = securityContext.certificate.replaceAll(RegExp(r'\s'), '');
+  client.badCertificateCallback = (cert, host, port) => cert.pem.replaceAll(RegExp(r'\s'), '') == ownCertificate;
 
   try {
     // `show` is an internal endpoint that is only served on the v2 path, so the

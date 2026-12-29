@@ -9,9 +9,17 @@
 /// 2.2       | 1.18.0
 const protocolVersion = '2.2';
 
-/// The default http server port and
-/// and multicast port.
-const defaultPort = 53317;
+/// The HTTP server also handles desktop instance handover. Keep this separate
+/// from LocalSend and the optional LocalSend agent (53317 and 53318).
+const defaultPort = 53319;
+const localSendPort = 53317;
+
+/// Multicast stays on the shared LocalSend channel. Custom networks retain
+/// the upstream single-port behavior. Mirrors the Rust discovery adapter.
+int discoveryPort(int port) => port == defaultPort ? localSendPort : port;
+
+/// Try RemoteSend first, keeping a custom or previously selected port exact.
+List<int> peerPorts(int port) => port == defaultPort ? const [defaultPort, localSendPort] : [port];
 
 /// The default discovery timeout in milliseconds.
 /// This is the time the discovery server waits for responses.

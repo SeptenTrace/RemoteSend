@@ -212,6 +212,15 @@ impl DiscoveryInstance {
 /// before starting again.
 static RUNNING_DISCOVERY: Mutex<Option<Arc<DiscoveryInstance>>> = Mutex::const_new(None);
 
+// Mirrors the Flutter application's defaultPort. LocalSend peers listen for
+// multicast on 53317, then connect to the HTTP port in the announcement.
+fn multicast_port(server_port: u16) -> u16 {
+    match server_port {
+        53319 => localsend::multicast::DEFAULT_PORT,
+        custom => custom,
+    }
+}
+
 /// Starts the discovery: binds the UDP multicast sockets on all usable
 /// network interfaces, answers announcements of other devices with an HTTP
 /// register request, and keeps the store of confirmed devices.
@@ -219,8 +228,8 @@ static RUNNING_DISCOVERY: Mutex<Option<Arc<DiscoveryInstance>>> = Mutex::const_n
 /// Announcements are received from the IPv4 [group] and, as a LocalSend
 /// extension, from the (currently hardcoded) IPv6 group `ff12::fd3a:e420`.
 ///
-/// [port] is used both to bind the multicast sockets and as the HTTP server
-/// port announced to other devices. [cert_pem] and [private_key_pem] are this
+/// [port] is the announced HTTP port. The RemoteSend default shares the
+/// LocalSend UDP channel. [cert_pem] and [private_key_pem] are this
 /// device's TLS identity, sent as client certificate with every register
 /// request; [fingerprint] must be the certificate's SHA-256 fingerprint.
 ///
@@ -266,7 +275,7 @@ pub async fn start_discovery(
             group,
             // Hardcoded for now; becomes a parameter once the app exposes it.
             group_v6: Some(DEFAULT_MULTICAST_GROUP_V6),
-            port,
+            port: multicast_port(port),
             interface_filter: InterfaceFilter {
                 whitelist: network_whitelist,
                 blacklist: network_blacklist,
@@ -638,5 +647,17 @@ fn rs_stored_device(stored: StatefulDevice) -> RsStoredDevice {
         fingerprint: device.fingerprint,
         download: device.download,
         channels,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::multicast_port;
+
+    #[test]
+    fn multicast_shares_the_upstream_channel_only_for_default_http() {
+        assert_eq!(multicast_port(53319), 53317);
+        assert_eq!(multicast_port(53317), 53317);
+        assert_eq!(multicast_port(55555), 55555);
     }
 }

@@ -291,6 +291,27 @@ async fn test_targeted_discovery_does_not_discover_itself() {
 }
 
 #[tokio::test]
+async fn split_port_scan_discovers_legacy_and_separate_http_servers() {
+    let (shared, _legacy_stop) = start_register_server("LocalSend", "legacy", None).await;
+    let (http, _remote_stop) = start_register_server("RemoteSend", "remote", None).await;
+    let Some(instance) = start_instance("Scanner", shared, http).await else {
+        return skip("no network interface available for multicast");
+    };
+
+    let found = instance
+        .handle
+        .scan_subnet(Ipv4Addr::new(127, 0, 0, 99), http, ProtocolType::Http)
+        .await
+        .expect("split-port scan failed");
+    for (fingerprint, port) in [("legacy", shared), ("remote", http)] {
+        assert!(found.iter().any(|peer| {
+            peer.device.fingerprint == fingerprint
+                && peer.device.channel.http().is_some_and(|c| c.port == port)
+        }));
+    }
+}
+
+#[tokio::test]
 async fn test_subnet_scan_finds_device_on_loopback() {
     let multicast_port = NEXT_MULTICAST_PORT.fetch_add(1, Ordering::Relaxed);
     let (server_port, _server_stop) =

@@ -10,6 +10,7 @@ import 'package:localsend_app/util/native/platform_check.dart';
 import 'package:localsend_app/widget/custom_icon_button.dart';
 import 'package:localsend_app/widget/dialogs/not_available_on_platform_dialog.dart';
 import 'package:localsend_app/widget/responsive_list_view.dart';
+import 'package:localsend_isolates/constants.dart';
 import 'package:refena_flutter/refena_flutter.dart';
 
 class TroubleshootPage extends StatelessWidget {
@@ -18,6 +19,7 @@ class TroubleshootPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final settings = context.ref.watch(settingsProvider);
+    final udpPort = discoveryPort(settings.port);
     return Scaffold(
       appBar: AppBar(
         title: Text(t.troubleshootPage.title),
@@ -30,15 +32,15 @@ class TroubleshootPage extends StatelessWidget {
           if (checkPlatformIsDesktop())
             _TroubleshootItem(
               symptomText: t.troubleshootPage.firewall.symptom,
-              solutionText: t.troubleshootPage.firewall.solution(port: settings.port),
+              solutionText: t.troubleshootPage.firewall.solution(port: '$udpPort (UDP) / ${settings.port} (TCP)'),
               primaryButton: _FixButton(
                 label: t.troubleshootPage.fixButton,
                 onTapMap: {
                   TargetPlatform.windows: _CommandFixAction(
                     adminPrivileges: true,
                     commands: [
-                      'netsh advfirewall firewall add rule name="LocalSend" dir=in action=allow protocol=TCP localport=${settings.port}',
-                      'netsh advfirewall firewall add rule name="LocalSend" dir=in action=allow protocol=UDP localport=${settings.port}',
+                      'netsh advfirewall firewall add rule name="RemoteSend" dir=in action=allow protocol=TCP localport=${settings.port}',
+                      'netsh advfirewall firewall add rule name="RemoteSend" dir=in action=allow protocol=UDP localport=$udpPort',
                     ],
                   ),
                 },

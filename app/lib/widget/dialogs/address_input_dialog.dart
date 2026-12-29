@@ -11,6 +11,7 @@ import 'package:localsend_app/provider/last_devices.provider.dart';
 import 'package:localsend_app/provider/local_ip_provider.dart';
 import 'package:localsend_app/provider/settings_provider.dart';
 import 'package:localsend_app/widget/dialogs/error_dialog.dart';
+import 'package:localsend_isolates/constants.dart';
 import 'package:localsend_isolates/model/device.dart';
 import 'package:localsend_isolates/rust/api/model.dart';
 import 'package:localsend_isolates/util/rust.dart';
@@ -72,22 +73,25 @@ class _AddressInputDialogState extends State<AddressInputDialog> with Refena {
     final List<Future<void>> futures = [
       for (final ip in candidates)
         () async {
-          try {
-            final response = await ref
-                .read(httpProvider)
-                .discovery
-                .register(
-                  protocol: https ? ProtocolType.https : ProtocolType.http,
-                  ip: ip,
-                  port: port,
-                  payload: payload,
-                );
-
-            foundDevice = response.toDevice(ip, port, https);
-            deviceCompleter.complete();
-          } catch (e) {
-            error = e.toString();
-            rethrow;
+          final ports = candidate == null ? peerPorts(port) : [port];
+          final client = ref.read(httpProvider).discovery;
+          for (final targetPort in ports) {
+            if (deviceCompleter.isCompleted || !mounted) return;
+            try {
+              final response = await client.register(
+                protocol: https ? ProtocolType.https : ProtocolType.http,
+                ip: ip,
+                port: targetPort,
+                payload: payload,
+              );
+              if (!deviceCompleter.isCompleted) {
+                foundDevice = response.toDevice(ip, targetPort, https);
+                deviceCompleter.complete();
+              }
+              return;
+            } catch (e) {
+              error = e.toString();
+            }
           }
         }(),
     ];
@@ -203,7 +207,7 @@ class _AddressInputDialogState extends State<AddressInputDialog> with Refena {
                             TextSpan(
                               text: device.ip,
                               style: TextStyle(color: Theme.of(context).colorScheme.primary),
-                              recognizer: TapGestureRecognizer()..onTap = () async => _submit(localIps, settings.port, device.ip),
+                              recognizer: TapGestureRecognizer()..onTap = () async => _submit(localIps, device.port, device.ip),
                             ),
                           ];
                         })
