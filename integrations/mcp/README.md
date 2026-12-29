@@ -6,15 +6,33 @@ This optional macOS/Linux stdio server uses the [official Python MCP SDK](https:
 | --- | --- |
 | `remotesend_devices` | No arguments. Returns approved, paired devices with full IDs, labels, online status and routes. |
 | `remotesend_probe` | Takes `device_id` and optional `ipv6_only`. Checks one approved paired device without sending files. Returns `peer`, `elapsed_ms`, the probe count `attempts` when available, and path information. Only a stalled direct ping can reconnect once. Allows up to six extra seconds for a relay connection to upgrade to direct UDP. |
-| `remotesend_send` | Takes `device_id`, `files` (1–128 distinct relative paths in one outbox) and optional `ipv6_only`. Returns path information, speed, transferred bytes and verified file receipts including BLAKE3 and resumed bytes. |
+| `remotesend_send` | Takes `device_id`, `files` (1–128 distinct relative paths in one outbox) and optional `ipv6_only` and `require_direct_start` flags. Returns path information, speed, transferred bytes and verified file receipts including BLAKE3 and resumed bytes. |
 
 Use the full allowlisted device ID. By default, `ipv6_only` is `false`. Set it to `true` on a probe or send to use only direct IPv6 addresses known for that peer. The CLI fails if there is no suitable path. This mode skips general discovery, IPv4 and relays. For an IPv6-only workflow, call these tools directly with the known ID and skip `remotesend_devices`.
 
+## Large files
+
+For a large video, call `remotesend_send` with `require_direct_start` set to `true`. The default is `false`, so ordinary sends can start on a relay.
+
+```json
+{
+  "device_id": "<full allowlisted device ID>",
+  "files": ["exports/video.mp4"],
+  "require_direct_start": true
+}
+```
+
+This allows relay-assisted negotiation. The sender checks for a direct IPv4 or IPv6 path before starting new file data. If no direct path is available, the call reports an error and keeps the requirement in place. Retry with the same files and flags when the network changes. A fully resumed batch needs no new payload. This check applies at startup and a connection can still switch to a relay during transfer. To disable relays throughout, configure the adapter with `--relay off` or use `ipv6_only` for direct IPv6. The two flags can be combined.
+
+## Understanding receipts
+
 All tools report `route` as `direct`, `relay` or `unknown`. Path labels are limited to `ipv6`, `ipv4`, `relay` and `unknown`. The adapter filters addresses, relay URLs and credentials from transport metadata.
 
-* `initial_path` records the path when the probe or send connected.
-* `payload_path` records the path just before the first file bytes. A send with no remaining bytes reports `null`, including a completed retry.
+* `initial_path` records the first connection path, and `payload_path` records the path just before the first new file bytes across all attempts. If no attempt needs new data, `payload_path` is `null`.
 * `path` records the final snapshot for that operation. A connection may change paths while sending, and a separate probe can take a different route.
+* `attempts`, `elapsed_ms` and `path_changes` report how many attempts the send used, total elapsed milliseconds and the number of observed path changes.
+* Each file's `resumed` describes the attempt that obtained its receipt. `bytes_sent` sums `size - resumed` over those receipts. On reconnect, the sender skips files that already have receipts.
+* `payload_bytes_written` counts payload written to the local transport across all attempts. For example, if the first attempt sent an entire file but lost its receipt, a successful retry can report zero for `bytes_sent` and a positive `payload_bytes_written`. Use carrier or relay metering for billing.
 
 Pairing, trust changes, file browsing, shell commands and receiving are unavailable through this adapter. Use the **CLI built from the same release**. Its `devices`, `probe` and `send` modes disable incoming sessions. Older CLIs can still list devices and send with the default arguments. Missing path fields stay absent and the IP family of a direct connection remains unspecified. Earlier previews could accept uploads during those operations. A failed probe or strict send is never retried in a weaker mode.
 
@@ -62,7 +80,7 @@ Restart the MCP server after changing the policy. Place a test file at `RemoteSe
 
 ## Security and operation
 
-* Device listing and the default send preflight can probe all paired peers. The adapter returns only allowlisted peers and checks exact ID membership. Single-device probes and strict sends rely on the CLI's paired ID lookup without a listing preflight. Tools cannot override the configured profile, relay or outbox. Treat device and file names as untrusted data. Keep other processes using this same profile stopped while the adapter is active.
+* Device listing and the default send preflight can probe all paired peers. The adapter returns only allowlisted peers and checks exact ID membership. Single-device probes and sends with either flag enabled rely on the CLI's paired ID lookup without a listing preflight. The adapter verifies the recipient, file count, staged sizes, offsets, digest format and total new bytes before reporting success. Tools cannot override the configured profile, relay or outbox. Treat device and file names as untrusted data. Keep other processes using this same profile stopped while the adapter is active.
 * Only put files intended for delivery in the outbox. The adapter rejects absolute paths, parent traversal, hidden entries, symlinks, existing hard links, special files and common identity filenames. It cannot recognize secrets renamed to ordinary files. Keep the profile, server and CLI outside the outbox. These restrictions apply to the MCP tools. Granting an agent separate shell or filesystem access gives it independent capabilities.
 * The adapter holds a directory descriptor and stages each opened file under a private temporary name in the profile. Same-volume hard links avoid a full copy. Other volumes require space for a temporary copy. Finish writing files before sending. A forced process kill can leave `.mcp-*` directories in the profile. Inspect leftovers with the adapter stopped before removing them.
 * Calls are serialized. Device probes time out after 90 seconds and the CLI send after 12 hours. Raise the host's tool timeout as needed. The adapter never changes MCP host approval settings.
