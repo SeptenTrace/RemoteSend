@@ -188,7 +188,8 @@ VECTORS = {
 
 async def verify_delivery(sender, receiver, paths, *, retry=False):
     target = "手机" if retry or receiver.route == "relay" else receiver.id
-    result = await sender.run("send", "--to", target, "--", *paths)
+    gate = [] if receiver.route == "relay" else ["--require-direct-start"]
+    result = await sender.run("send", "--to", target, *gate, "--", *paths)
     check(result["peer"] == receiver.id, "Wrong delivery peer")
     receiver.check_path(result)
     check(result["initial_path"] in (*receiver.paths, "unknown"), "Unexpected initial send path")
@@ -214,6 +215,11 @@ async def verify_delivery(sender, receiver, paths, *, retry=False):
         )
     check(result["bytes_sent"] == (0 if retry else total), "Wrong byte count")
     check(
+        result["attempts"] == 1 and result["payload_bytes_written"] == result["bytes_sent"],
+        "Wrong attempt accounting",
+    )
+    check(result["elapsed_ms"] >= 0 and result["path_changes"] >= 0, "Invalid transfer telemetry")
+    check(
         type(result["bytes_per_second"]) is int and result["bytes_per_second"] >= 0,
         "Missing transfer rate",
     )
@@ -234,7 +240,12 @@ async def deliver(sender, receiver, listener, paths, *, retry=False):
             check({row["name"] for row in complete} == {p.name for p in paths}, "Incomplete receive event")
             check(
                 all(
-                    row["peer"] == sender.id and row["direction"] == "receive" and row["done"] == row["total"]
+                    row["peer"] == sender.id
+                    and row["direction"] == "receive"
+                    and row["done"] == row["total"]
+                    and row["resumed"] == (row["total"] if retry else 0)
+                    and row["attempt"] == 1
+                    and row["batch_complete"] is True
                     for row in complete
                 ),
                 "Wrong receiver progress",
@@ -304,6 +315,21 @@ async def smoke(root, args):
             return
         if args.relay_only:
             await deliver(sender, receiver, listener, [sample])
+            blocked = root / "requires-direct.bin"
+            blocked.write_bytes(b"new sample")
+            denied_start = await sender.run(
+                "send", "--to", receiver.id, "--require-direct-start", "--", blocked, code=1
+            )
+            check(
+                denied_start.get("code") == "direct_required",
+                "Expected direct-only start to refuse the relay",
+            )
+            check(not (receiver.inbox / blocked.name).exists(), "Blocked file published")
+            check(
+                all(part.stat().st_size == 0 for part in (receiver.inbox / ".remotesend-v1").glob("*.part")),
+                "Blocked payload reached the relay receiver",
+            )
+            print("PASS: automatic relay works and a direct-start gate blocks new payload", flush=True)
             return
         replay = await sender.run("pair", ticket=ticket, code=1)
         check("denied" in replay["error"], "Expected explicit single-use invitation denial")

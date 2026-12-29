@@ -89,14 +89,18 @@ async def recovery(root, binary):
 
         # Exactly one invocation. Restart only the receiver, while this sender
         # is still waiting for the interrupted file's receipt.
-        async with sender.process("send", "--require-direct-start", "--to", receiver.id, "--", *paths) as sending:
+        async with sender.process(
+            "send", "--require-direct-start", "--to", receiver.id, "--", *paths
+        ) as sending:
             status = await asyncio.wait_for(initial.wait(), timeout=30)
             check(status == -signal.SIGXFSZ, "Receiver did not hit its private file limit")
             check(sending.returncode is None, "Sender exited before recovery")
             first = (receiver.inbox / paths[0].name).stat()
             parts = list((receiver.inbox / ".remotesend-v1").glob("*.part"))
             check(len(parts) == 1 and parts[0].stat().st_size == LIMIT, "Unexpected interrupted prefix")
-            check(not any((receiver.inbox / path.name).exists() for path in paths[1:]), "Premature publication")
+            check(
+                not any((receiver.inbox / path.name).exists() for path in paths[1:]), "Premature publication"
+            )
             async with receiver.process("receive") as restarted:
                 rows = await receive_event(restarted, receiver)
                 stdout, _ = await sending.communicate()
@@ -120,7 +124,9 @@ async def main(binary):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--binary", type=Path, default=Path("target/release/remotesend"))
     options = parser.parse_args()
     if sys.platform not in ("darwin", "linux"):
