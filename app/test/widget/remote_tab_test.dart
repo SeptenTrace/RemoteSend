@@ -246,6 +246,7 @@ void main() {
     await session.enable('Desk', '');
     await _show(tester, session);
     await _tap(tester, find.text('Paste invitation'));
+    expect(tester.widget<TextField>(find.byType(TextField).first).obscureText, isTrue);
     await tester.enterText(find.byType(TextField).first, 'bad');
     await _tap(tester, find.text('Pair'));
     expect(find.textContaining('Secret should stay private'), findsNothing);
@@ -282,7 +283,8 @@ void main() {
     final session = backend.session();
     await session.enable('Desk', '');
     await _show(tester, session, chinese: true);
-    expect(find.text('在线 · 加密中继'), findsOneWidget);
+    expect(find.text('在线 · 直连'), findsOneWidget);
+    expect(find.text('在线 · 加密中继'), findsNothing);
     expect(find.text('Tablet · 直连'), findsOneWidget);
     expect(find.textContaining('3.2 KB/s'), findsOneWidget);
     expect(tester.widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).value, 0.25);
@@ -294,6 +296,49 @@ void main() {
     expect(backend.last('cancel'), {'op': 'cancel', 'peer': 'abc123'});
     expect(find.text('片段.mp4'), findsNothing);
     expect(tester.takeException(), isNull);
+    session.dispose();
+  });
+
+  testWidgets('one notice per pending request even when status is refreshed repeatedly', (tester) async {
+    final senders = <String>[];
+    final session = RemoteSession(command: backend.call, getPaths: () async => (home: '/identity', inbox: '/inbox'), onNewRequest: senders.add);
+    await session.enable('Desk', '');
+    backend.status['pending'] = [
+      {'id': 'r1', 'peer': 'abc123'},
+    ];
+    await session.refresh();
+    await session.refresh();
+    expect(senders, ['Tablet']);
+    await session.run({'op': 'decide', 'id': 'r1', 'accept': false});
+    backend.status['pending'] = [
+      {'id': 'r2', 'peer': 'abc123'},
+    ];
+    await session.refresh();
+    expect(senders, ['Tablet', 'Tablet']);
+    session.dispose();
+  });
+
+  testWidgets('a cancelled connection never displays a live waiting or failure message', (tester) async {
+    backend.status['transfers'] = [
+      {
+        'peer': 'abc123',
+        'name': '',
+        'direction': 'send',
+        'state': 'failed',
+        'error': 'transfer cancelled',
+        'route': 'unknown',
+        'done': 0,
+        'total': 0,
+        'bytes_per_second': 0,
+      },
+    ];
+    final session = backend.session();
+    await session.enable('Desk', '');
+    await _show(tester, session, chinese: true);
+    expect(find.text('已停止'), findsOneWidget);
+    expect(find.text('等待设备响应'), findsNothing);
+    expect(find.text('失败'), findsNothing);
+    expect(find.text('transfer cancelled'), findsNothing);
     session.dispose();
   });
 

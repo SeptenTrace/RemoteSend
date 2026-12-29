@@ -10,9 +10,22 @@ import 'package:localsend_isolates/util/file_size_helper.dart';
 
 String _route(BuildContext context, String? route) => switch (route) {
   'direct' => context.trRemote('Direct', '直连'),
+  'mixed' => context.trRemote('Direct and relay', '直连和中继'),
   'relay' => context.trRemote('Encrypted relay', '加密中继'),
   _ => context.trRemote('Checking route', '正在检测连接方式'),
 };
+
+String _failure(BuildContext context, String error) {
+  final tr = context.trRemote;
+  if (error.contains('transfer cancelled')) return tr('Transfer stopped', '已停止传输');
+  if (error.contains('request denied')) return tr('The other device declined the transfer.', '对方未接受此次传输。');
+  if (error.contains('device did not answer') || error.contains('no response from device')) {
+    return tr('No response. Make sure RemoteSend is running on the other device.', '未收到响应，请确认对方已开启跨网传输。');
+  }
+  if (error.contains('request expired')) return tr('The receive request has expired.', '接收请求已过期。');
+  if (error.contains('insufficient free space')) return tr('Not enough free space.', '可用空间不足。');
+  return error;
+}
 
 class RemoteTab extends StatelessWidget {
   final RemoteSession session;
@@ -232,8 +245,8 @@ class _SetupState extends State<_Setup> {
           const SizedBox(height: 18),
           Text(
             tr(
-              'Pair once. RemoteSend connects directly when possible. A public relay can forward encrypted data and see connection metadata, but cannot read your files.',
-              '配对后优先直连。必要时由公共中继转发加密数据。中继可见连接元数据，无法读取文件内容。',
+              'Pair once and connect directly when possible. By default, public discovery links your device ID to a relay. Relays see connection metadata but cannot read your files.',
+              '配对后优先直连。默认通过公共发现服务发布本机设备 ID 与中继地址的对应关系。中继可见连接元数据，无法读取文件内容。',
             ),
           ),
           const SizedBox(height: 8),
@@ -318,10 +331,11 @@ class _PeerTileState extends State<_PeerTile> {
         final size = files.fold(0, (sum, file) => sum + file.size).asReadableFileSize;
         final count = files.length;
         final detail = files.take(5).map((file) => file.name).join('\n');
+        final summary = tr(count == 1 ? '1 file' : '$count files', '$count 个文件');
         if (!await confirmRemote(
           context,
           title: tr('Send to ${peer.name}?', '发送至 ${peer.name}？'),
-          details: '${shortId(peer.id)}\n\n$detail${count > 5 ? '\n…' : ''}\n\n${tr('$count files', '$count 个文件')} · $size',
+          details: '${shortId(peer.id)}\n\n$detail${count > 5 ? '\n…' : ''}\n\n$summary · $size',
           action: tr('Send', '发送'),
         )) {
           return;
@@ -329,7 +343,8 @@ class _PeerTileState extends State<_PeerTile> {
         final result = await session.run({'op': 'send', 'peer': peer.id, 'paths': selection.paths.cast<String>()});
         if (mounted) {
           final n = (result['files'] as List).length;
-          context.showSnackBar(context.trRemote('Delivered $n files to ${peer.name}', '已向 ${peer.name} 送达 $n 个文件'));
+          final delivered = n == 1 ? 'Delivered 1 file to ${peer.name}' : 'Delivered $n files to ${peer.name}';
+          context.showSnackBar(context.trRemote(delivered, '已向 ${peer.name} 送达 $n 个文件'));
         }
       } else if (action == 'forget') {
         if (await confirmRemote(
@@ -356,7 +371,7 @@ class _PeerTileState extends State<_PeerTile> {
         if (mounted) context.showSnackBar(context.trRemote('Device ID copied', '已复制设备 ID'));
       }
     } catch (e) {
-      if (mounted) context.showSnackBar(e.toString());
+      if (mounted) context.showSnackBar(_failure(context, e.toString()));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -366,6 +381,8 @@ class _PeerTileState extends State<_PeerTile> {
   Widget build(BuildContext context) {
     final peer = widget.peer;
     final tr = context.trRemote;
+    final selectedRoute = widget.session.status?.activeRoute(peer.id);
+    final online = peer.online || selectedRoute != null;
     final sending = widget.session.sending(peer.id);
     final disabled = _busy || sending || widget.session.changing;
     return Padding(
@@ -378,8 +395,8 @@ class _PeerTileState extends State<_PeerTile> {
               children: [
                 Text(peer.name, style: Theme.of(context).textTheme.titleMedium, maxLines: 2, overflow: TextOverflow.ellipsis),
                 Text(
-                  peer.online ? '${tr('Online', '在线')} · ${_route(context, peer.route)}' : tr('Offline', '离线'),
-                  style: TextStyle(color: peer.online ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.onSurfaceVariant),
+                  online ? '${tr('Online', '在线')} · ${_route(context, selectedRoute ?? peer.route)}' : tr('Offline', '离线'),
+                  style: TextStyle(color: online ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.onSurfaceVariant),
                 ),
                 Text(
                   '${shortId(peer.id)} · ${peer.autoAccept ? tr('Auto-accept', '自动接收') : tr('Ask each time', '每次询问')}',
@@ -429,7 +446,7 @@ class _ReceivePrompt extends StatelessWidget {
       try {
         await session.run({'op': 'decide', 'id': request.id, 'accept': accept});
       } catch (e) {
-        if (context.mounted) context.showSnackBar(e.toString());
+        if (context.mounted) context.showSnackBar(_failure(context, e.toString()));
       }
     }
 
@@ -493,11 +510,20 @@ class _TransferTile extends StatelessWidget {
     final peer = state.peerName(t['peer'] as String);
     final complete = t['state'] == 'complete';
     final active = t['state'] == 'active';
+    final rawError = t['error'] as String?;
+    final cancelled = rawError == 'transfer cancelled';
+    final title = name.isNotEmpty
+        ? name
+        : active
+        ? tr('Waiting for device', '等待设备响应')
+        : incoming
+        ? tr('Incoming transfer', '传入文件')
+        : tr('Outgoing transfer', '传出文件');
     final details = [
-      if (active) '${done.asReadableFileSize} / ${total.asReadableFileSize}' else total.asReadableFileSize,
+      if (active) '${done.asReadableFileSize} / ${total.asReadableFileSize}' else if (name.isNotEmpty) total.asReadableFileSize,
       if (active) '${speed.asReadableFileSize}/s',
       if (complete) tr('Complete', '已完成'),
-      if (!active && !complete) tr('Failed', '失败'),
+      if (cancelled) tr('Stopped', '已停止') else if (!active && !complete) tr('Failed', '失败'),
     ];
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 10),
@@ -514,7 +540,7 @@ class _TransferTile extends StatelessWidget {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  name.isEmpty ? tr('Waiting for device', '等待设备响应') : name,
+                  title,
                   style: Theme.of(context).textTheme.titleSmall,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
@@ -535,10 +561,13 @@ class _TransferTile extends StatelessWidget {
                 ),
             ],
           ),
-          Text('$peer · ${_route(context, t['route'] as String?)}', style: Theme.of(context).textTheme.bodySmall),
+          Text(
+            !active && t['route'] == 'unknown' ? peer : '$peer · ${_route(context, t['route'] as String?)}',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
           if (!active || name.isNotEmpty) Text(details.join(' · ')),
-          if (active) LinearProgressIndicator(value: total > 0 ? (done / total).clamp(0.0, 1.0) : null, semanticsLabel: name),
-          if (t['error'] != null) Text(t['error'] as String, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+          if (active) LinearProgressIndicator(value: total > 0 ? (done / total).clamp(0.0, 1.0) : null, semanticsLabel: title),
+          if (rawError != null && !cancelled) Text(_failure(context, rawError), style: TextStyle(color: Theme.of(context).colorScheme.error)),
         ],
       ),
     );

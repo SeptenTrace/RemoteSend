@@ -7,6 +7,7 @@ import 'package:localsend_app/config/init.dart';
 import 'package:localsend_app/config/theme.dart';
 import 'package:localsend_app/gen/strings.g.dart';
 import 'package:localsend_app/pages/home_page_controller.dart';
+import 'package:localsend_app/pages/remote/remote_dialogs.dart';
 import 'package:localsend_app/pages/remote/remote_session.dart';
 import 'package:localsend_app/pages/remote/remote_tab.dart';
 import 'package:localsend_app/pages/tabs/receive_tab.dart';
@@ -65,7 +66,24 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with Refena {
   bool _dragAndDropIndicator = false;
-  final _remote = RemoteSession();
+  late final _remote = RemoteSession(onNewRequest: _notifyRemote);
+
+  void _notifyRemote(String sender) {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    final vm = context.read(homePageControllerProvider);
+    if (vm.currentTab == HomeTab.remote) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(context.trRemote('$sender wants to send files', '$sender 请求发送文件')),
+        action: SnackBarAction(
+          label: context.trRemote('Review', '查看'),
+          onPressed: () {
+            if (mounted) vm.changeTab(HomeTab.remote);
+          },
+        ),
+      ),
+    );
+  }
 
   @override
   void dispose() {

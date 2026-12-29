@@ -43,6 +43,17 @@ class RemoteStatus {
       transfers = (status['transfers'] as List? ?? const []).cast<RemoteMap>();
 
   String peerName(String id) => peers.where((p) => p.id == id).firstOrNull?.name ?? shortId(id);
+  // A heartbeat can take a different path to the transfer it is probing.
+  // The selected route of an active stream is authoritative for its own peer.
+  String? activeRoute(String peer) {
+    final routes = {
+      for (final transfer in transfers)
+        if (transfer['state'] == 'active' && transfer['peer'] == peer && (transfer['route'] == 'direct' || transfer['route'] == 'relay'))
+          transfer['route'] as String,
+    };
+    return routes.length > 1 ? 'mixed' : routes.firstOrNull;
+  }
+
   bool get active => transfers.any((t) => t['state'] == 'active');
 }
 
@@ -81,10 +92,15 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
   int _epoch = 0;
   int _sequence = 0;
   final _sending = <String>{};
+  final void Function(String sender)? onNewRequest;
+  Set<String> _announced = {};
 
-  RemoteSession({Future<RemoteMap> Function(RemoteMap) command = remoteCommand, Future<RemotePaths> Function() getPaths = _paths})
-    : _command = command,
-      _getPaths = getPaths {
+  RemoteSession({
+    Future<RemoteMap> Function(RemoteMap) command = remoteCommand,
+    Future<RemotePaths> Function() getPaths = _paths,
+    this.onNewRequest,
+  }) : _command = command,
+       _getPaths = getPaths {
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -92,7 +108,12 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
   bool get busy => _sending.isNotEmpty || status?.active == true;
 
   void _publish() {
-    if (!_disposed) notifyListeners();
+    if (_disposed) return;
+    final requests = status?.pending ?? const <ReceiveRequest>[];
+    final fresh = requests.where((request) => !_announced.contains(request.id)).firstOrNull;
+    _announced = {for (final request in requests) request.id};
+    if (fresh != null) onNewRequest?.call(status!.peerName(fresh.peer));
+    notifyListeners();
   }
 
   Future<void> restore(String alias) async {

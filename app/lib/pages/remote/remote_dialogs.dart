@@ -168,7 +168,8 @@ class _PairDialogState extends State<PairDialog> {
                   TextField(
                     controller: _ticket,
                     enabled: !_loading,
-                    maxLines: 2,
+                    obscureText: true,
+                    enableIMEPersonalizedLearning: false,
                     enableSuggestions: false,
                     autocorrect: false,
                     decoration: InputDecoration(
