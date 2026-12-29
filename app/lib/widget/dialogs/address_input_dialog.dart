@@ -10,6 +10,7 @@ import 'package:localsend_app/provider/http_provider.dart';
 import 'package:localsend_app/provider/last_devices.provider.dart';
 import 'package:localsend_app/provider/local_ip_provider.dart';
 import 'package:localsend_app/provider/settings_provider.dart';
+import 'package:localsend_app/util/lan_target.dart';
 import 'package:localsend_app/widget/dialogs/error_dialog.dart';
 import 'package:localsend_isolates/constants.dart';
 import 'package:localsend_isolates/model/device.dart';
@@ -47,11 +48,12 @@ class _AddressInputDialogState extends State<AddressInputDialog> with Refena {
   bool _fetching = false;
   String? _error;
 
-  Future<void> _submit(List<String> localIps, int port, [String? candidate]) async {
+  Future<void> _submit(List<String> localIps, int port, [Device? recent]) async {
+    if (_fetching) return;
     final List<String> candidates;
     final String input = _input.trim();
-    if (candidate != null) {
-      candidates = [candidate];
+    if (recent != null) {
+      candidates = [recent.ip!];
     } else if (_mode == _InputMode.ip) {
       candidates = [input];
     } else {
@@ -62,7 +64,8 @@ class _AddressInputDialogState extends State<AddressInputDialog> with Refena {
       _fetching = true;
     });
 
-    final https = ref.read(settingsProvider).https;
+    final settings = ref.read(settingsProvider);
+    final https = settings.https || (recent?.https ?? false);
 
     final deviceCompleter = Completer<void>();
     Device? foundDevice;
@@ -70,41 +73,39 @@ class _AddressInputDialogState extends State<AddressInputDialog> with Refena {
 
     final payload = ref.read(deviceFullInfoProvider).toRegisterDto();
 
-    final List<Future<void>> futures = [
-      for (final ip in candidates)
-        () async {
-          final ports = candidate == null ? peerPorts(port) : [port];
-          final client = ref.read(httpProvider).discovery;
-          for (final targetPort in ports) {
-            if (deviceCompleter.isCompleted || !mounted) return;
-            try {
-              final response = await client.register(
-                protocol: https ? ProtocolType.https : ProtocolType.http,
-                ip: ip,
-                port: targetPort,
-                payload: payload,
-              );
-              if (!deviceCompleter.isCompleted) {
-                foundDevice = response.toDevice(ip, targetPort, https);
-                deviceCompleter.complete();
-              }
-              return;
-            } catch (e) {
-              error = e.toString();
-            }
-          }
-        }(),
-    ];
-
-    // Wait until,
-    // - a device is found
-    // - all candidates are checked
-    try {
-      await Future.any([
-        deviceCompleter.future,
-        Future.wait(futures),
-      ]);
-    } catch (_) {}
+    late final client = ref
+        .read(httpProvider)
+        .registrationClient(
+          timeoutMs: settings.discoveryTimeout > 0 && settings.discoveryTimeout <= 0xffffffff ? settings.discoveryTimeout : defaultDiscoveryTimeout,
+          fingerprint: recent?.fingerprint,
+        );
+    final futures = candidates.map((input) async {
+      try {
+        final device = await findLanTarget(
+          input: input,
+          port: port,
+          ownFingerprint: payload.token,
+          recent: recent,
+          probe: (host, targetPort) async {
+            if (deviceCompleter.isCompleted || !mounted) throw StateError('Discovery ended.');
+            final response = await client.register(
+              protocol: https ? ProtocolType.https : ProtocolType.http,
+              ip: host,
+              port: targetPort,
+              payload: payload,
+            );
+            return response.toDevice(host, targetPort, https);
+          },
+        );
+        if (!deviceCompleter.isCompleted) {
+          foundDevice = device;
+          deviceCompleter.complete();
+        }
+      } catch (e) {
+        error = e.toString();
+      }
+    });
+    await Future.any([deviceCompleter.future, Future.wait(futures)]);
 
     if (!mounted) {
       return;
@@ -192,7 +193,7 @@ class _AddressInputDialogState extends State<AddressInputDialog> with Refena {
           ] else ...[
             if (lastDevices.isEmpty)
               Text(
-                '${t.general.example}: ${localIps.firstOrNull?.ipPrefix ?? '192.168.2'}.123',
+                '${t.general.example}: ${localIps.firstOrNull?.ipPrefix ?? '192.168.2'}.123 / ${localIps.firstOrNull?.ipPrefix ?? '192.168.2'}.123:${settings.port}',
                 style: const TextStyle(color: Colors.grey),
               )
             else
@@ -205,9 +206,9 @@ class _AddressInputDialogState extends State<AddressInputDialog> with Refena {
                           return [
                             if (index != 0) const TextSpan(text: ', '),
                             TextSpan(
-                              text: device.ip,
+                              text: formatLanTarget(device.ip!, device.port),
                               style: TextStyle(color: Theme.of(context).colorScheme.primary),
-                              recognizer: TapGestureRecognizer()..onTap = () async => _submit(localIps, device.port, device.ip),
+                              recognizer: TapGestureRecognizer()..onTap = () async => _submit(localIps, device.port, device),
                             ),
                           ];
                         })

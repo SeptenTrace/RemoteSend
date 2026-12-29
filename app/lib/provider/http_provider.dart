@@ -21,6 +21,18 @@ class HttpClientCollection {
   }) : _privateKey = privateKey,
        _certificate = certificate;
 
+  /// A bounded registration, including the response body. A silent service
+  /// on the first port must not prevent trying the other installation.
+  RsHttpClient registrationClient({required int timeoutMs, String? fingerprint}) {
+    return createClient(
+      privateKey: _privateKey,
+      cert: _certificate,
+      version: LsHttpClientVersion.v2,
+      expectedFingerprint: fingerprint,
+      timeoutMs: timeoutMs,
+    );
+  }
+
   /// A client that only talks to the peer holding the certificate with the
   /// given [fingerprint].
   ///
