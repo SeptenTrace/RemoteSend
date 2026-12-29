@@ -60,4 +60,6 @@ Restart the MCP server after changing the policy. Place a test file at `RemoteSe
 
 ## Tests
 
-From `integrations/mcp`, run `"$VENV/bin/python" -B -m unittest -v`. Set `REMOTESEND_TEST_CLI` to the absolute binary path to include a direct QUIC test using two temporary profiles, synthetic payloads and the actual stdio protocol. This test uses the host's local network interfaces with public relays off.
+From `integrations/mcp`, run `"$VENV/bin/python" -B -m unittest -v`. Set `REMOTESEND_TEST_CLI` to the absolute binary path to include two direct QUIC tests through the actual stdio protocol. They use temporary profiles, synthetic files and local interfaces with public relays off.
+
+The interruption test applies a 768 KiB file-size limit only to a temporary receiver process. Once the OS stops it mid-batch, the test cancels the MCP request, checks staging cleanup and restarts the receiver with its original identity. It verifies the exact resume offset, BLAKE3 receipts, final bytes, a zero-byte repeat send and rejection of a second paired device outside the allowlist.

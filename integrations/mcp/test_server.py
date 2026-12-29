@@ -4,6 +4,7 @@ import asyncio
 import errno
 import json
 import os
+import signal
 import sys
 import tempfile
 import unittest
@@ -90,7 +91,7 @@ class Adapter(unittest.IsolatedAsyncioTestCase):
             "--allow-device",
             device,
         ]
-        params = StdioServerParameters(command=sys.executable, args=args)
+        params = StdioServerParameters(command=sys.executable, args=args, env={"HOME": str(self.root)})
         async with (
             stdio_client(params) as channels,
             ClientSession(*channels, read_timeout_seconds=60) as session,
@@ -199,51 +200,147 @@ class Adapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(copied.read_bytes(), b"replaced")
         self.assertFalse(copied.samefile(self.source))
 
-    @unittest.skipUnless(os.environ.get("REMOTESEND_TEST_CLI"), "set REMOTESEND_TEST_CLI for real QUIC")
-    async def test_real_cli_over_stdio(self):
-        cli = Path(os.environ["REMOTESEND_TEST_CLI"]).resolve(strict=True)
-        sender, receiver, inbox = (self.root / p for p in ("sender", "receiver", "inbox"))
+    @asynccontextmanager
+    async def receiver(self, cli, sender, inbox, *, limit=None, restart=False):
+        """Pair a disposable local receiver or restart it with the same identity."""
         base = [str(cli), "--json", "--relay", "off", "--home"]
-        peer = await asyncio.create_subprocess_exec(
-            *base,
-            receiver,
-            "--inbox",
-            inbox,
-            "invite",
-            "--auto-accept",
-            "--receive",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        mode = ["receive"] if restart else ["invite", "--auto-accept", "--receive"]
+        command = [*base, inbox.parent / "profile", "--inbox", inbox, *mode]
+        if limit:
+            # Only the child inherits the file limit. SIGXFSZ stops the actual
+            # receiver at a reproducible offset, independent of network speed.
+            wrapper = """
+import os, resource, signal, sys
+limit = int(sys.argv[1])
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+            command = [sys.executable, "-IB", "-c", wrapper, str(limit), *command]
+        options = {
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.DEVNULL,
+            "env": {"HOME": str(self.root)},
+        }
+        peer = await asyncio.create_subprocess_exec(*command, **options)
         try:
-            invite = json.loads(await asyncio.wait_for(peer.stdout.readline(), timeout=10))
-            pairing = await asyncio.create_subprocess_exec(
-                *base,
-                sender,
-                "pair",
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            output, _ = await asyncio.wait_for(
-                pairing.communicate((invite["ticket"] + "\n").encode()), timeout=45
-            )
-            device = json.loads(output)["id"]
-            self.assertEqual(device, invite["id"])
-            async with self.session(cli, sender, device) as session:
-                files = ["--help", "测试.bin"]
-                payload = os.urandom(1024 * 1024 + 51)
-                (self.box / files[1]).write_bytes(payload)
-                result = await session.call_tool("remotesend_send", {"device_id": device, "files": files})
-                self.assertFalse(result.is_error, result)
-                self.assertEqual(result.structured_content["route"], "direct")
-                self.assertEqual(result.structured_content["bytes_sent"], len(payload) + 6)
-                self.assertEqual((inbox / files[1]).read_bytes(), payload)
-                self.assertEqual((inbox / files[0]).read_bytes(), b"sample")
+            event = json.loads(await asyncio.wait_for(peer.stdout.readline(), timeout=10))
+            self.assertTrue(event["ok"])
+            if not restart:
+                pairing = await asyncio.create_subprocess_exec(
+                    *base,
+                    sender,
+                    "pair",
+                    stdin=asyncio.subprocess.PIPE,
+                    **options,
+                )
+                try:
+                    output, _ = await asyncio.wait_for(
+                        pairing.communicate((event["ticket"] + "\n").encode()), timeout=45
+                    )
+                finally:
+                    if pairing.returncode is None:
+                        pairing.kill()
+                    await pairing.wait()
+                self.assertEqual(pairing.returncode, 0)
+                self.assertEqual(json.loads(output)["id"], event["id"])
+            yield peer, event["id"]
         finally:
             if peer.returncode is None:
                 peer.terminate()
             await peer.wait()
+
+    @unittest.skipUnless(os.environ.get("REMOTESEND_TEST_CLI"), "set REMOTESEND_TEST_CLI for real QUIC")
+    async def test_real_cli_over_stdio(self):
+        cli = Path(os.environ["REMOTESEND_TEST_CLI"]).resolve(strict=True)
+        sender, inbox = self.root / "sender", self.root / "phone" / "inbox"
+        async with (
+            self.receiver(cli, sender, inbox) as (_, device),
+            self.session(cli, sender, device) as session,
+        ):
+            files = ["--help", "测试.bin"]
+            payload = os.urandom(1024 * 1024 + 51)
+            (self.box / files[1]).write_bytes(payload)
+            result = await session.call_tool("remotesend_send", {"device_id": device, "files": files})
+            self.assertFalse(result.is_error, result)
+            self.assertEqual(result.structured_content["route"], "direct")
+            self.assertEqual(result.structured_content["bytes_sent"], len(payload) + 6)
+            self.assertEqual((inbox / files[1]).read_bytes(), payload)
+            self.assertEqual((inbox / files[0]).read_bytes(), b"sample")
+
+    @unittest.skipUnless(os.environ.get("REMOTESEND_TEST_CLI"), "set REMOTESEND_TEST_CLI for real QUIC")
+    async def test_interrupted_cli_batch_resumes_over_stdio(self):
+        cli = Path(os.environ["REMOTESEND_TEST_CLI"]).resolve(strict=True)
+        sender = self.root / "sender"
+        inbox, other = (self.root / name / "inbox" for name in ("phone", "other"))
+        payload = bytes(range(251)) * 8193 + b"EOF"
+        # Fixed BLAKE3 vector computed independently of the receipt.
+        digest = "6511aa409629bef018b32b7dd564ba0c883b04229f01d2a401904888f9658d8a"
+        limit = 768 * 1024
+        source = self.box / "resume.bin"
+        source.write_bytes(payload)
+        files = [self.source.name, source.name]
+        async with (
+            self.receiver(cli, sender, other) as (_, excluded),
+            self.receiver(cli, sender, inbox, limit=limit) as (peer, device),
+            self.session(cli, sender, device) as session,
+        ):
+            args = {"device_id": device, "files": files}
+            denied = await session.call_tool("remotesend_send", {**args, "device_id": excluded})
+            self.assertTrue(denied.is_error)
+            self.assertEqual(list(other.iterdir()), [])
+
+            sending = asyncio.create_task(session.call_tool("remotesend_send", args))
+            try:
+                self.assertEqual(await asyncio.wait_for(peer.wait(), timeout=20), -signal.SIGXFSZ)
+            finally:
+                sending.cancel()
+                (outcome,) = await asyncio.gather(sending, return_exceptions=True)
+            # QUIC may have already reported the interruption before cancellation.
+            if isinstance(outcome, BaseException):
+                self.assertIsInstance(outcome, asyncio.CancelledError)
+            else:
+                self.assertTrue(outcome.is_error, outcome)
+            async with asyncio.timeout(8):
+                while list(sender.glob(".mcp-*")):
+                    await asyncio.sleep(0.02)
+            self.assertEqual(source.stat().st_nlink, 1)
+            self.assertEqual(self.source.stat().st_nlink, 1)
+            self.assertEqual((inbox / files[0]).read_bytes(), b"sample")
+            self.assertFalse((inbox / files[1]).exists())
+            (partial,) = (inbox / ".remotesend-v1").glob("*.part")
+            self.assertEqual(partial.read_bytes(), payload[:limit])
+
+            async with self.receiver(cli, sender, inbox, restart=True) as (_, restored):
+                self.assertEqual(restored, device)
+                allowed = (await session.call_tool("remotesend_devices")).structured_content["devices"]
+                self.assertEqual([peer["id"] for peer in allowed], [device])
+                for offset in (limit, len(payload)):
+                    result = await session.call_tool("remotesend_send", args)
+                    self.assertFalse(result.is_error, result)
+                    body = result.structured_content
+                    self.assertEqual(body["peer"], device)
+                    self.assertEqual(body["route"], "direct")
+                    self.assertEqual(body["bytes_sent"], len(payload) - offset)
+                    first, second = body["files"]
+                    self.assertEqual(
+                        first,
+                        {
+                            "name": files[0],
+                            "size": 6,
+                            "resumed": 6,
+                            "blake3": "15d61c69cbe868bcde776d350a56102fd8128d40415a8fefa508a53e9b8bf6d9",
+                        },
+                    )
+                    self.assertEqual(
+                        second, {"name": files[1], "size": len(payload), "resumed": offset, "blake3": digest}
+                    )
+                    self.assertEqual((inbox / files[1]).read_bytes(), payload)
+                    self.assertFalse(partial.exists())
+                    self.assertCountEqual([p.name for p in inbox.iterdir()], [".remotesend-v1", *files])
+                    self.assertFalse(list(sender.glob(".mcp-*")))
+                self.assertEqual(list(other.iterdir()), [])
 
 
 if __name__ == "__main__":
