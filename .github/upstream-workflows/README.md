@@ -1,0 +1,1 @@
+These workflows are retained for upstream comparison only. They refer to LocalSend releases, signing environments or distribution identifiers and must not run in this fork. RemoteSend builds use the regular CI checks and the separate CLI artifacts workflow. No build step publishes a release.

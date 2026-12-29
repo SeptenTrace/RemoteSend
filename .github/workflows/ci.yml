@@ -1,6 +1,10 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -80,6 +84,12 @@ jobs:
       # `packages/core` declares its modules unconditionally while their
       # dependencies are optional, so it only builds with a feature set that
       # pulls all of them in.
+      - name: RemoteSend format, lint and protocol tests
+        run: |
+          rustup component add rustfmt
+          cargo fmt --package remotesend --check
+          cargo clippy --locked --package remotesend --all-targets -- -D warnings
+          cargo test --locked --package remotesend
       - name: Clippy (core)
         working-directory: packages/core
         run: cargo clippy --features full --all-targets

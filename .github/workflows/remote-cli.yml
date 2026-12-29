@@ -1,0 +1,45 @@
+name: RemoteSend CLI artifacts
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install --profile minimal
+      - name: Run unit and paired-endpoint tests
+        run: cargo test --locked -p remotesend
+      - name: Compile
+        run: cargo build --release --locked -p remotesend
+      - name: Archive Linux CLI
+        if: runner.os == 'Linux'
+        run: |
+          target/release/remotesend --help
+          tar czf remotesend-linux-x64.tar.gz -C target/release remotesend
+          sha256sum remotesend-linux-x64.tar.gz > remotesend-linux-x64.tar.gz.sha256
+      - name: Archive Windows CLI
+        if: runner.os == 'Windows'
+        run: |
+          target/release/remotesend.exe --help
+          Compress-Archive -Path target/release/remotesend.exe -DestinationPath remotesend-windows-x64.zip
+          $hash = (Get-FileHash -Algorithm SHA256 -Path remotesend-windows-x64.zip).Hash.ToLower()
+          "$hash  remotesend-windows-x64.zip" | Set-Content -Encoding ascii remotesend-windows-x64.zip.sha256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: remotesend-${{ matrix.os }}
+          path: |
+            remotesend-*.tar.gz*
+            remotesend-*.zip*
+          if-no-files-found: error
