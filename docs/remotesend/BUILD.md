@@ -1,0 +1,36 @@
+# Build and verify RemoteSend
+
+Use a clean checkout, Flutter 3.41.9, the Rust toolchain in `rust-toolchain.toml` and the platform build tools for the target. Keep the checked-in lockfiles. The Rust crate `remotesend` builds the agent CLI and the paired transport. The legacy crate `localsend-cli` is a separate upstream program.
+
+## Verify changes
+
+```sh
+(cd app && flutter pub get && flutter analyze && flutter test)
+(cd packages/localsend_isolates && flutter test)
+cargo fmt --package remotesend --check
+cargo clippy --locked -p remotesend --all-targets -- -D warnings
+cargo test --locked -p remotesend
+cargo test --locked -p localsend --features full
+cargo test --locked -p rust_lib_localsend_app
+cargo test --locked -p server
+cargo build --locked --release -p remotesend
+python3 support/tests/remotesend_cli.py
+```
+
+The default CLI check uses two private profiles and local QUIC. For a large-file test, allow over 8 GiB of free space and run `cargo test --locked -p remotesend --release resumes_above_four_gib -- --ignored`. For a public relay check, explicitly run `python3 support/tests/remotesend_cli.py --relay-only`. The latter transfers a small synthetic sample over the Internet.
+
+## Build installable previews
+
+From the repository root, set `REMOTESEND_DIST` to an output directory if desired. Packaging defaults to `app/dist`. Each packaging script writes a SHA-256 sidecar. Verify the sidecars from inside the output directory with `shasum -a 256 -c *.sha256`.
+
+* **macOS** requires Xcode and CocoaPods. Run `bash support/scripts/compile_mac_dmg.sh`. The default ad hoc identity has no signing team. Its build omits hardened runtime to load ad hoc frameworks while keeping the app sandbox. Real signing identities retain hardened runtime. Before external distribution, provision Developer ID, sign the nested targets in Xcode, and set `REMOTESEND_SIGN_ID` and `REMOTESEND_NOTARY_PROFILE` for DMG signing and notarization. The packaging script refuses a non-Developer ID app in this mode.
+* **macOS CLI** uses `rustup target add aarch64-apple-darwin x86_64-apple-darwin` and `bash support/scripts/compile_mac_cli.sh all`. Use `arm64` or `x64` to build one architecture.
+* **Android arm64** requires JDK 17, Android SDK 36, Build Tools 36.0.0, the Flutter-selected NDK and the Rust target `aarch64-linux-android`. Set `ANDROID_HOME`. Configure the ignored `app/android/key.properties` with `storeFile`, `storePassword`, `keyAlias` and `keyPassword`. Keep the keystore outside this checkout. Set `storeFile` to an absolute path. Run `REMOTESEND_ANDROID_TARGETS=android-arm64 bash support/scripts/compile_android_apk.sh`. The script verifies the app ID, rejects debug builds and checks the APK signature. Back up the signing key separately for in-place upgrades.
+* **Linux and Windows** use the [desktop preview workflow](../../.github/workflows/remote-desktop.yml). It checks the native FFI response, launches the app on a fresh runner and waits for its LAN listener. The Windows archive is unsigned. The [CLI workflow](../../.github/workflows/remote-cli.yml) builds the binaries independently.
+* **iOS** uses `rustup target add aarch64-apple-ios` followed by `cd app && flutter build ios --release --no-codesign`. An unsigned archive is for build verification. A matching provisioning profile, entitlements and signing identity are necessary for device deployment.
+
+## Reproduce the cross-network check
+
+Use a disposable receiver with a fresh private directory and an empty inbox. Do not reuse a personal profile. Run `remotesend --home /private/test/profile --inbox /private/test/inbox --json invite --auto-accept --receive` and keep the process running. Give the five-minute invitation to the repository's Actions secret `REMOTESEND_TEST_INVITATION` through a private prompt or stdin. Never use a workflow input for the ticket.
+
+Dispatch [the Internet smoke test](../../.github/workflows/remote-wan.yml) on a trusted main branch after the CLI workflow succeeds. It uses the latest successful main Linux CLI artifact, pairs once and sends two deterministic payloads from a hosted runner. It reports route, size and SHA-256. Compare both files on the receiver with `sha256sum remotesend-*.bin` or `shasum -a 256 remotesend-*.bin`. Remove the temporary secret, stop the receiver and retire its disposable identity. This check exercises a separate Internet connection. A carrier transition requires a SIM-equipped device.
