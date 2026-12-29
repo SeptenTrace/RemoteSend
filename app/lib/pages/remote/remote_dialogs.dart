@@ -202,8 +202,8 @@ class _PairDialogState extends State<PairDialog> {
                 ],
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: Text(tr('Auto-accept from this device', '自动接收此设备的文件')),
-                  subtitle: Text(tr('Allow all file types without asking.', '允许对方免确认发送任意文件。')),
+                  title: Text(tr('Auto-accept from this device', '自动接收文件')),
+                  subtitle: Text(tr('Allow all file types without asking.', '此设备可免确认发送任意文件。')),
                   value: _accept,
                   onChanged: _loading ? null : (value) => setState(() => _accept = value),
                 ),

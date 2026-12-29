@@ -236,7 +236,7 @@ class _SetupState extends State<_Setup> {
           Icon(Icons.devices_rounded, size: 64, color: Theme.of(context).colorScheme.primary),
           const SizedBox(height: 16),
           Text(
-            tr('Send original files over Wi-Fi or mobile data', '通过 Wi-Fi 或移动网络传送原文件'),
+            tr('Send original files over Wi-Fi or mobile data', '用 Wi-Fi 或移动网络传原件'),
             style: Theme.of(context).textTheme.titleLarge,
             textAlign: TextAlign.center,
           ),
@@ -248,7 +248,7 @@ class _SetupState extends State<_Setup> {
             ),
           ),
           const SizedBox(height: 8),
-          Text(tr('Starts when you open the app. Mobile data charges may apply.', '开启后随应用启动。使用移动网络可能产生流量费用。')),
+          Text(tr('Starts when you open the app. Mobile data charges may apply.', '开启后随应用启动。移动网络可能收费。')),
           const SizedBox(height: 20),
           TextFormField(
             controller: _name,

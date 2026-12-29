@@ -34,14 +34,26 @@ if grep -q '^application-debuggable' "$STAGE/badging.txt"; then
 fi
 VERSION=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" "$STAGE/badging.txt")
 check_version "$VERSION"
-ABI=$(sed -n "s/^native-code: '\([^']*\)'[[:space:]]*$/\1/p" "$STAGE/badging.txt")
-case "$ABI" in
-  arm64-v8a) ARCH=arm64 ;;
-  armeabi-v7a) ARCH=arm ;;
-  x86_64) ARCH=x64 ;;
-  '') grep -q '^native-code: ' "$STAGE/badging.txt" || fail 'Missing native libraries'
-      ARCH=universal ;;
-  *) fail "Unknown native ABI: $ABI" ;;
+# Android considers even one plugin .so as evidence of ABI support. Make
+# sure every advertised CPU also has the Flutter engine, Dart AOT and Rust.
+unzip -Z1 "$APK" > "$STAGE/entries.txt"
+ABIS=$(sed -n "s/^native-code: //p" "$STAGE/badging.txt" | tr -d "'")
+[[ -n "$ABIS" ]] || fail 'Missing native libraries'
+ARCH=
+for abi in $ABIS; do
+  case "$abi" in
+    arm64-v8a) label=arm64 ;;
+    armeabi-v7a) label=arm ;;
+    x86_64) label=x64 ;;
+    *) fail "Unknown native ABI: $abi" ;;
+  esac
+  for lib in libapp libflutter librust_lib_localsend_app; do
+    grep -Fxq "lib/$abi/$lib.so" "$STAGE/entries.txt" || fail "Missing $lib for $abi"
+  done
+  ARCH=${ARCH:+$ARCH-}$label
+done
+case "$ARCH" in
+  *-*-*) ARCH=universal ;;
 esac
 OUT="$STAGE/RemoteSend-$VERSION-android-$ARCH.apk"
 mv "$APK" "$OUT"

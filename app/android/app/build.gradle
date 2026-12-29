@@ -68,6 +68,20 @@ android {
     buildTypes {
         release {
             signingConfig signingConfigs.release
+
+            // Flutter's default filters include every supported CPU. Without an
+            // explicit selection, plugin-only .so files advertise unusable ABIs.
+            if (project.findProperty("target-platform") && !project.findProperty("split-per-abi")?.toBoolean()) {
+                def abiByTarget = ["android-arm": "armeabi-v7a", "android-arm64": "arm64-v8a", "android-x64": "x86_64"]
+                def targets = project.property("target-platform").split(",")
+                ndk.abiFilters.clear()
+                targets.each { target ->
+                    if (!abiByTarget.containsKey(target)) {
+                        throw new GradleException("Unknown Android target: $target")
+                    }
+                    ndk.abiFilters.add(abiByTarget[target])
+                }
+            }
         }
         debug {
             applicationIdSuffix ".debug"
