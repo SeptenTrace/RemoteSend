@@ -9,7 +9,7 @@
 //! as long as the application is busy.
 
 use localsend::crypto::cert::generate_self_signed;
-use localsend::discovery::{self, DeviceIdentity, DiscoveryConfig, DiscoveryEvent};
+use localsend::discovery::{self, DeviceIdentity, DiscoveryConfig, DiscoveryEvent, HttpChannel};
 use localsend::http::client::LsHttpClientV2;
 use localsend::http::dto_v2::RegisterDtoV2;
 use localsend::http::server::v2::ServerEventV2;
@@ -101,16 +101,17 @@ async fn register_keeps_answering_when_events_are_not_consumed() {
     }
 }
 
-/// A scan that confirms more devices than the event channel holds must still
-/// finish and return them, even though the application reads no event.
+/// A scan must finish even if the application has no capacity for any new
+/// events. macOS may only route 127.0.0.1 locally, so a loopback /24 is not
+/// guaranteed to produce 255 replies. Saturate the channel before scanning.
 #[tokio::test(flavor = "multi_thread")]
 async fn subnet_scan_finishes_when_events_are_not_consumed() {
-    // Every 127.0.0.x address reaches this server, so the scan confirms the
-    // whole subnet at once.
     let (port, _stop_tx, _server_event_rx) = start_server_with_stalled_events().await;
 
     let cert = generate_self_signed().expect("Failed to generate an identity");
-    let (event_tx, _events) = mpsc::channel::<DiscoveryEvent>(CHANNEL_CAPACITY);
+    let (event_tx, events) = mpsc::channel::<DiscoveryEvent>(CHANNEL_CAPACITY);
+    let _backlog = event_tx.try_reserve_many(CHANNEL_CAPACITY).unwrap();
+    assert_eq!(events.capacity(), 0);
     let (_discovery_stop_tx, discovery_stop_rx) = oneshot::channel();
 
     let handle = discovery::start(
@@ -134,7 +135,7 @@ async fn subnet_scan_finishes_when_events_are_not_consumed() {
                 private_key_pem: cert.private_key_pem,
             },
             timeout: discovery::DEFAULT_DISCOVERY_TIMEOUT,
-            event_tx: Some(event_tx),
+            event_tx: Some(event_tx.clone()),
         },
         discovery_stop_rx,
     )
@@ -149,8 +150,28 @@ async fn subnet_scan_finishes_when_events_are_not_consumed() {
     .expect("Subnet scan failed");
 
     assert!(
-        found.len() > CHANNEL_CAPACITY,
-        "the scan must return every confirmed device, got {} for a channel of {CHANNEL_CAPACITY}",
-        found.len()
+        found.iter().any(|device| {
+            device.device.fingerprint == "target-fingerprint"
+                && device.device.http().is_some_and(|c| c.host == "127.0.0.1" && c.port == port)
+        }),
+        "a saturated event channel must not lose the loopback target"
     );
+
+    // Also exercise a real burst larger than the channel on every platform.
+    // This API returns one result per successful probe, even for repeated peers.
+    let channel = HttpChannel {
+        host: "127.0.0.1".to_owned(),
+        port,
+        protocol: ProtocolType::Http,
+    };
+    let count = CHANNEL_CAPACITY * 4;
+    let replies = tokio::time::timeout(
+        Duration::from_secs(10),
+        handle.discover_known_http_channels(vec![channel; count]),
+    )
+    .await
+    .expect("discovery burst blocked on the full event channel")
+    .expect("discovery burst failed");
+    assert_eq!(replies.len(), count);
+    assert_eq!(events.capacity(), 0);
 }
