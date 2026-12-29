@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:localsend_app/util/native/macos_channel.dart';
 import 'package:logging/logging.dart';
-import 'package:package_info_plus/package_info_plus.dart';
 import 'package:win32_registry/win32_registry.dart';
 
 const startHiddenFlag = '--hidden';
@@ -12,21 +11,14 @@ final _logger = Logger('AutoStartHelper');
 
 Future<bool> enableAutoStart({required bool startHidden}) async {
   try {
-    final packageInfo = await PackageInfo.fromPlatform();
     switch (defaultTargetPlatform) {
       case TargetPlatform.linux:
-        String contents =
-            '''
-[Desktop Entry]
-Type=Application
-Name=${packageInfo.appName}
-Comment=${packageInfo.appName} startup script
-Icon=${packageInfo.packageName}
-Exec=${Platform.resolvedExecutable}${startHidden ? ' $startHiddenFlag' : ''}
-StartupNotify=false
-Terminal=false
-''';
-        final file = File(_getLinuxFilePath(packageInfo.packageName));
+        final contents = linuxAutoStartEntry(
+          executable: Platform.resolvedExecutable,
+          environment: Platform.environment,
+          startHidden: startHidden,
+        );
+        final file = File(linuxAutoStartFilePath(Platform.environment));
         if (!file.parent.existsSync()) {
           file.parent.createSync(recursive: true);
         }
@@ -48,17 +40,16 @@ Terminal=false
         return false;
     }
   } catch (e) {
-    _logger.warning('Could enable auto start', e);
+    _logger.warning('Could not enable auto start', e);
     return false;
   }
 }
 
 Future<bool> disableAutoStart() async {
   try {
-    final packageInfo = await PackageInfo.fromPlatform();
     switch (defaultTargetPlatform) {
       case TargetPlatform.linux:
-        final file = File(_getLinuxFilePath(packageInfo.packageName));
+        final file = File(linuxAutoStartFilePath(Platform.environment));
         if (file.existsSync()) {
           file.deleteSync();
         }
@@ -80,10 +71,9 @@ Future<bool> disableAutoStart() async {
 }
 
 Future<bool> isAutoStartEnabled() async {
-  final packageInfo = await PackageInfo.fromPlatform();
   switch (defaultTargetPlatform) {
     case TargetPlatform.linux:
-      return File(_getLinuxFilePath(packageInfo.packageName)).existsSync();
+      return File(linuxAutoStartFilePath(Platform.environment)).existsSync();
     case TargetPlatform.macOS:
       return await getLaunchAtLogin();
     case TargetPlatform.windows:
@@ -94,10 +84,9 @@ Future<bool> isAutoStartEnabled() async {
 }
 
 Future<bool> isAutoStartHidden() async {
-  final packageInfo = await PackageInfo.fromPlatform();
   switch (defaultTargetPlatform) {
     case TargetPlatform.linux:
-      final file = File(_getLinuxFilePath(packageInfo.packageName));
+      final file = File(linuxAutoStartFilePath(Platform.environment));
       if (!file.existsSync()) {
         return false;
       }
@@ -121,10 +110,36 @@ RegistryKey _getWindowsRegistryKey() {
   );
 }
 
-String _getLinuxFilePath(String appName) {
-  // XDG base directory paths must be absolute; unset, empty, or relative values fall back to $HOME/.config.
-  // https://specifications.freedesktop.org/basedir/latest/#basics
-  final configHome = Platform.environment['XDG_CONFIG_HOME'];
-  final base = configHome == null || configHome.isEmpty || !Directory(configHome).isAbsolute ? '${Platform.environment['HOME']}/.config' : configHome;
-  return '$base/autostart/$appName.desktop';
+// package_info_plus uses the Dart package name ("localsend_app") on Linux.
+// Keep the desktop integration independent of the upstream profile.
+@visibleForTesting
+String linuxAutoStartFilePath(Map<String, String> environment) {
+  final configHome = environment['XDG_CONFIG_HOME'];
+  final base = configHome != null && configHome.startsWith('/') ? configHome : '${environment['HOME']}/.config';
+  return '$base/autostart/io.github.septentrace.remotesend.desktop';
+}
+
+@visibleForTesting
+String linuxAutoStartEntry({required String executable, required Map<String, String> environment, required bool startHidden}) {
+  // An AppImage's temporary mount goes away after exit. Use the original
+  // image path only if this process is actually running from that mount.
+  final mount = environment['APPDIR'];
+  final image = environment['APPIMAGE'];
+  if (mount != null && mount.startsWith('/') && executable.startsWith('$mount/') && image != null && image.startsWith('/')) {
+    executable = image;
+  }
+  if (executable.contains(RegExp(r'[\r\n\x00]'))) {
+    throw const FormatException('Invalid desktop executable path');
+  }
+  // Desktop strings and Exec arguments each consume one layer of escaping.
+  final quoted = executable.replaceAll('%', '%%').replaceAllMapped(RegExp(r'["\\$`]'), (match) => '\\${match[0]}').replaceAll('\\', '\\\\');
+  return '''
+[Desktop Entry]
+Type=Application
+Name=RemoteSend
+Icon=remotesend
+Exec="$quoted"${startHidden ? ' $startHiddenFlag' : ''}
+StartupNotify=false
+Terminal=false
+''';
 }
