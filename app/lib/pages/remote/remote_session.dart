@@ -10,8 +10,27 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 typedef RemoteMap = Map<String, dynamic>;
 typedef RemotePaths = ({String home, String inbox});
-typedef RemotePeer = ({String id, String name, bool autoAccept, bool online, String route});
+typedef RemotePeer = ({String id, String name, bool autoAccept, bool online, String route, String? path});
 typedef ReceiveRequest = ({String id, String peer, int? count, int? bytes, String? preview});
+
+/// The route is authoritative. Only a direct route can identify an IP family.
+/// An IP family by itself says nothing about whether a connection is local.
+enum RemotePath {
+  ipv6,
+  ipv4,
+  direct,
+  relay,
+  unknown
+  ;
+
+  static RemotePath resolve(Object? route, Object? path) => switch ((route, path)) {
+    ('direct', 'ipv6') => ipv6,
+    ('direct', 'ipv4') => ipv4,
+    ('direct', _) => direct,
+    ('relay', _) => relay,
+    _ => unknown,
+  };
+}
 
 // This is unverified sender metadata for display only. Never derive an inbox path from it.
 final _unsafePreview = RegExp(r'[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff/\\]');
@@ -61,21 +80,21 @@ class RemoteStatus {
             autoAccept: p['auto_accept'] == true,
             online: p['online'] == true,
             route: p['route'] as String? ?? 'unknown',
+            path: p['path'] as String?,
           ),
       ],
       pending = [for (final r in status['pending'] as List? ?? const []) _request(r as RemoteMap)],
       transfers = (status['transfers'] as List? ?? const []).cast<RemoteMap>();
 
   String peerName(String id) => peers.where((p) => p.id == id).firstOrNull?.name ?? shortId(id);
+
   // A heartbeat can take a different path to the transfer it is probing.
-  // The selected route of an active stream is authoritative for its own peer.
-  String? activeRoute(String peer) {
-    final routes = {
+  // Simultaneous send and receive streams may also use different IP families.
+  Set<RemotePath> activePaths(String peer) {
+    return {
       for (final transfer in transfers)
-        if (transfer['state'] == 'active' && transfer['peer'] == peer && (transfer['route'] == 'direct' || transfer['route'] == 'relay'))
-          transfer['route'] as String,
-    };
-    return routes.length > 1 ? 'mixed' : routes.firstOrNull;
+        if (transfer['state'] == 'active' && transfer['peer'] == peer) RemotePath.resolve(transfer['route'], transfer['path']),
+    }..remove(RemotePath.unknown);
   }
 
   bool get active => transfers.any((t) => t['state'] == 'active');

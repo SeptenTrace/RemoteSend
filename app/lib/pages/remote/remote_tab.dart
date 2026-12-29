@@ -9,11 +9,12 @@ import 'package:localsend_app/util/ui/snackbar.dart';
 import 'package:localsend_app/widget/responsive_list_view.dart';
 import 'package:localsend_isolates/util/file_size_helper.dart';
 
-String _route(BuildContext context, String? route) => switch (route) {
-  'direct' => context.trRemote('Direct', '直连'),
-  'mixed' => context.trRemote('Direct and relay', '直连和中继'),
-  'relay' => context.trRemote('Encrypted relay', '加密中继'),
-  _ => context.trRemote('Checking route', '正在检测连接方式'),
+String _pathLabel(BuildContext context, RemotePath path) => switch (path) {
+  RemotePath.ipv6 => context.trRemote('Direct (IPv6)', 'IPv6 直连'),
+  RemotePath.ipv4 => context.trRemote('Direct (IPv4)', 'IPv4 直连'),
+  RemotePath.direct => context.trRemote('Direct', '直连'),
+  RemotePath.relay => context.trRemote('Encrypted relay', '加密中继'),
+  RemotePath.unknown => context.trRemote('Checking route', '正在检测连接方式'),
 };
 
 String _failure(BuildContext context, String error) {
@@ -379,8 +380,12 @@ class _PeerTileState extends State<_PeerTile> {
   Widget build(BuildContext context) {
     final peer = widget.peer;
     final tr = context.trRemote;
-    final selectedRoute = widget.session.status?.activeRoute(peer.id);
-    final online = peer.online || selectedRoute != null;
+    final active = widget.session.status?.activePaths(peer.id) ?? const <RemotePath>{};
+    final online = peer.online || active.isNotEmpty;
+    // Keep the order stable even if the engine returns concurrent transfers in a different order.
+    final pathLabel = active.isEmpty
+        ? _pathLabel(context, RemotePath.resolve(peer.route, peer.path))
+        : RemotePath.values.where(active.contains).map((path) => _pathLabel(context, path)).join(' + ');
     final sending = widget.session.sending(peer.id);
     final disabled = _busy || sending || widget.session.changing;
     return Padding(
@@ -393,7 +398,7 @@ class _PeerTileState extends State<_PeerTile> {
               children: [
                 Text(peer.name, style: Theme.of(context).textTheme.titleMedium, maxLines: 2, overflow: TextOverflow.ellipsis),
                 Text(
-                  online ? '${tr('Online', '在线')} · ${_route(context, selectedRoute ?? peer.route)}' : tr('Offline', '离线'),
+                  online ? '${tr('Online', '在线')} · $pathLabel' : tr('Offline', '离线'),
                   style: TextStyle(color: online ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.onSurfaceVariant),
                 ),
                 Text(
@@ -541,6 +546,7 @@ class _TransferTile extends StatelessWidget {
     final speed = ((t['bytes_per_second'] as num?) ?? 0).round();
     final incoming = t['direction'] == 'receive';
     final peer = state.peerName(t['peer'] as String);
+    final path = RemotePath.resolve(t['route'], t['path']);
     final complete = t['state'] == 'complete';
     final active = t['state'] == 'active';
     final rawError = t['error'] as String?;
@@ -594,7 +600,7 @@ class _TransferTile extends StatelessWidget {
             ],
           ),
           Text(
-            !active && t['route'] == 'unknown' ? peer : '$peer · ${_route(context, t['route'] as String?)}',
+            !active && path == RemotePath.unknown ? peer : '$peer · ${_pathLabel(context, path)}',
             style: Theme.of(context).textTheme.bodySmall,
           ),
           if (!active || name.isNotEmpty) Text(details.join(' · ')),

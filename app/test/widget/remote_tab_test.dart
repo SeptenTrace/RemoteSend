@@ -12,6 +12,17 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 const _peer = {'id': 'abc123', 'name': 'Tablet', 'auto_accept': false, 'online': true, 'route': 'relay'};
 
+const _activeTransfer = {
+  'peer': 'abc123',
+  'name': 'movie.mp4',
+  'direction': 'send',
+  'state': 'active',
+  'route': 'direct',
+  'done': 2000,
+  'total': 4000,
+  'bytes_per_second': 1500,
+};
+
 class _Backend {
   final calls = <RemoteMap>[];
   RemoteMap last(String op) => calls.lastWhere((c) => c['op'] == op);
@@ -295,6 +306,103 @@ void main() {
     await session.refresh();
     await tester.pump();
     expect(find.textContaining('Relay disconnected'), findsNothing);
+    session.dispose();
+  });
+
+  testWidgets('path changes refresh live labels and completed transfers keep their own route', (tester) async {
+    backend.status['peers'] = [
+      {..._peer, 'route': 'direct', 'path': 'ipv4'},
+    ];
+    final session = backend.session();
+    await session.enable('Desk', '');
+    await _show(tester, session);
+    expect(find.text('Online · Direct (IPv4)'), findsOneWidget);
+
+    // Use the same peer and transfer throughout, including a change of IP family
+    // without a change of route. Exercise the actual automatic refresh timer.
+    for (final (route, path, label) in [
+      ('direct', 'ipv6', 'Direct (IPv6)'),
+      ('direct', 'ipv4', 'Direct (IPv4)'),
+      ('relay', 'relay', 'Encrypted relay'),
+    ]) {
+      backend.status['transfers'] = [
+        {..._activeTransfer, 'route': route, 'path': path},
+      ];
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump();
+      expect(find.text('Online · $label'), findsOneWidget);
+      expect(find.text('Tablet · $label'), findsOneWidget);
+      expect(find.textContaining('LAN'), findsNothing);
+    }
+
+    backend.status['peers'] = [
+      {..._peer, 'route': 'direct', 'path': 'ipv6'},
+    ];
+    backend.status['transfers'] = [
+      {..._activeTransfer, 'route': 'relay', 'path': 'relay', 'state': 'complete', 'done': 4000},
+      {..._activeTransfer, 'name': 'other.txt', 'path': 'ipv4', 'state': 'failed'},
+    ];
+    await session.refresh();
+    await tester.pump();
+    expect(find.text('Online · Direct (IPv6)'), findsOneWidget);
+    expect(find.text('Tablet · Encrypted relay'), findsOneWidget);
+    expect(find.text('Tablet · Direct (IPv4)'), findsOneWidget);
+    session.dispose();
+  });
+
+  testWidgets('a narrow Chinese device shows both active paths in a stable order', (tester) async {
+    tester.view.physicalSize = const Size(320, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    backend.status['peers'] = [
+      {..._peer, 'online': false, 'route': 'unknown', 'path': 'unknown'},
+    ];
+    final session = backend.session();
+    await session.enable('Desk', '');
+    await _show(tester, session, chinese: true);
+    expect(find.text('离线'), findsOneWidget);
+    const upload = {..._activeTransfer, 'path': 'ipv4'};
+    final download = {..._activeTransfer, 'name': '相片.jpg', 'path': 'ipv6', 'direction': 'receive'};
+    for (final transfers in [
+      [upload, download],
+      [download, upload],
+    ]) {
+      backend.status['transfers'] = transfers;
+      await session.refresh();
+      await tester.pump();
+      expect(find.text('在线 · IPv6 直连 + IPv4 直连'), findsOneWidget);
+      expect(find.text('Tablet · IPv6 直连'), findsOneWidget);
+      expect(find.text('Tablet · IPv4 直连'), findsOneWidget);
+      expect(find.textContaining('局域网'), findsNothing);
+    }
+    backend.status['transfers'] = [
+      download,
+      {...upload, 'route': 'relay', 'path': 'relay'},
+    ];
+    await session.refresh();
+    await tester.pump();
+    expect(find.text('在线 · IPv6 直连 + 加密中继'), findsOneWidget);
+    expect(find.text('Tablet · 加密中继'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    session.dispose();
+  });
+
+  testWidgets('legacy and incomplete transfer data never borrow an IP family from a heartbeat', (tester) async {
+    backend.status['peers'] = [
+      {..._peer, 'route': 'direct', 'path': 'ipv6'},
+    ];
+    backend.status['transfers'] = [_activeTransfer];
+    final session = backend.session();
+    await session.enable('Desk', '');
+    await _show(tester, session);
+    expect(find.text('Online · Direct'), findsOneWidget);
+    expect(find.text('Tablet · Direct'), findsOneWidget);
+    expect(find.textContaining('IPv6'), findsNothing);
+    expect(RemotePath.resolve('direct', 'unknown'), RemotePath.direct);
+    expect(RemotePath.resolve('direct', 'unrecognized'), RemotePath.direct);
+    expect(RemotePath.resolve('relay', 'ipv6'), RemotePath.relay);
+    expect(RemotePath.resolve('unknown', 'ipv4'), RemotePath.unknown);
     session.dispose();
   });
 
