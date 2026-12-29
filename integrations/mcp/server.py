@@ -256,7 +256,7 @@ def make_server(cli: Path, home: Path, outbox: Path, allowed: set[str], relay: s
         device_id: str, files: list[str], ipv6_only: bool = False, require_direct_start: bool = False
     ) -> dict[str, object]:
         """Send 1–128 relative outbox files to an approved full ID. ipv6_only disables relay and IPv4.
-        require_direct_start allows relay negotiation but requires a direct path to start new file data.
+        require_direct_start allows relay negotiation but requires direct IP to start data on each connection.
         The path can change during transfer.
         """
         require(device_id in allowed, "Device ID is not allowed.")

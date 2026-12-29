@@ -432,11 +432,11 @@ class Adapter(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(copied.samefile(self.source))
 
     @asynccontextmanager
-    async def receiver(self, cli, sender, inbox, *, limit=None, restart=False):
+    async def receiver(self, cli, sender, inbox, *, limit=None, restart=False, name="Phone"):
         """Pair a disposable local receiver or restart it with the same identity."""
         base = [str(cli), "--json", "--relay", "off", "--home"]
         mode = ["receive"] if restart else ["invite", "--auto-accept", "--receive"]
-        command = [*base, inbox.parent / "profile", "--inbox", inbox, *mode]
+        command = [*base, inbox.parent / "profile", "--inbox", inbox, "--name", name, *mode]
         if limit:
             # Only the child inherits the file limit. SIGXFSZ stops the actual
             # receiver at a reproducible offset, independent of network speed.
@@ -499,6 +499,43 @@ os.execv(sys.argv[2], sys.argv[2:])
             self.assertEqual(result.structured_content["bytes_sent"], len(payload) + 6)
             self.assertEqual((inbox / files[1]).read_bytes(), payload)
             self.assertEqual((inbox / files[0]).read_bytes(), b"sample")
+
+    @unittest.skipUnless(os.environ.get("REMOTESEND_TEST_CLI"), "set REMOTESEND_TEST_CLI for real QUIC")
+    async def test_guarded_send_checks_exact_ids_and_reports_each_attempt(self):
+        cli = Path(os.environ["REMOTESEND_TEST_CLI"]).resolve(strict=True)
+        sender, inbox = self.root / "sender", self.root / "phone" / "inbox"
+        args = {"files": [self.source.name], "require_direct_start": True}
+        help_proc = await asyncio.create_subprocess_exec(
+            cli, "send", "--help", stdout=asyncio.subprocess.PIPE
+        )
+        usage, _ = await help_proc.communicate()
+        self.assertEqual(help_proc.returncode, 0)
+        async with self.receiver(cli, sender, inbox, name=UNPAIRED) as (_, device):
+            # A 64-character device name must never stand in for an unpaired ID.
+            async with self.session(cli, sender, UNPAIRED) as session:
+                denied = await session.call_tool("remotesend_send", {**args, "device_id": UNPAIRED})
+                self.assertTrue(denied.is_error)
+                self.assertEqual(list(inbox.iterdir()), [])
+            async with self.session(cli, sender, device) as session:
+                for size in (6, 0):
+                    result = await session.call_tool("remotesend_send", {**args, "device_id": device})
+                    if b"--require-direct-start" not in usage:
+                        # An older CLI must fail without an unguarded retry.
+                        self.assertTrue(result.is_error)
+                        self.assertEqual(list(inbox.iterdir()), [])
+                        return
+                    self.assertFalse(result.is_error, result)
+                    body = result.structured_content
+                    self.assertEqual(body["bytes_sent"], size)
+                    self.assertEqual(body["payload_bytes_written"], size)
+                    self.assertEqual(body["attempts"], 1)
+                    self.assertGreaterEqual(body["elapsed_ms"], 0)
+                    self.assertGreaterEqual(body["path_changes"], 0)
+                    if size:
+                        self.assertIn(body["payload_path"], ("ipv4", "ipv6"))
+                    else:
+                        self.assertIsNone(body["payload_path"])
+                    self.assertEqual((inbox / self.source.name).read_bytes(), b"sample")
 
     @unittest.skipUnless(
         os.environ.get("REMOTESEND_TEST_CLI") and os.environ.get("REMOTESEND_TEST_IPV6") == "1",

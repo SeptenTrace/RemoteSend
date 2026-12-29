@@ -22,7 +22,9 @@ For a large video, call `remotesend_send` with `require_direct_start` set to `tr
 }
 ```
 
-This allows relay-assisted negotiation. The sender checks for a direct IPv4 or IPv6 path before starting new file data. If no direct path is available, the call reports an error and keeps the requirement in place. Retry with the same files and flags when the network changes. A fully resumed batch needs no new payload. This check applies at startup and a connection can still switch to a relay during transfer. To disable relays throughout, configure the adapter with `--relay off` or use `ipv6_only` for direct IPv6. The two flags can be combined.
+This allows relay-assisted negotiation. The sender checks for a direct IPv4 or IPv6 path before starting new file data on each connection, including reconnects. If no direct path is available, the call reports an error and keeps the requirement in place. Retry with the same files and flags when the network changes. A fully resumed batch needs no new payload. The path can still switch to a relay during transfer. To disable relays throughout, configure the adapter with `--relay off` or use `ipv6_only` for direct IPv6. The two flags can be combined.
+
+The CLI can reconnect up to twice after a transport timeout or reset during an approved upload. This requires a receiver that explicitly supports automatic resume and still grants unattended delivery. A manual approval covers one attempt. The adapter never reissues the send command on its own.
 
 ## Understanding receipts
 
@@ -87,6 +89,6 @@ Restart the MCP server after changing the policy. Place a test file at `RemoteSe
 
 ## Tests
 
-From `integrations/mcp`, run `"$VENV/bin/python" -B -m unittest -v`. Set `REMOTESEND_TEST_CLI` to the absolute binary path to include two direct QUIC tests through the actual stdio protocol. With a matching CLI and a usable local IPv6 interface, also set `REMOTESEND_TEST_IPV6=1` to check that a strict probe leaves the inbox empty and a strict send reports the IPv6 payload path followed by `null` on a repeat. These tests use temporary profiles, synthetic files and local interfaces with public relays off.
+From `integrations/mcp`, run `"$VENV/bin/python" -B -m unittest -v`. Set `REMOTESEND_TEST_CLI` to the absolute binary path to include direct QUIC tests through the actual stdio protocol. A guarded send checks that a device name resembling an unpaired ID cannot receive the file. It then checks first delivery and duplicate suppression, or verifies that an older CLI rejects the unsupported option without sending. With a matching CLI and a usable local IPv6 interface, also set `REMOTESEND_TEST_IPV6=1` to check that a strict probe leaves the inbox empty and a strict send reports the IPv6 payload path followed by `null` on a repeat. These tests use temporary profiles, synthetic files and local interfaces with public relays off.
 
 The interruption test applies a 768 KiB file-size limit only to a temporary receiver process. Once the OS stops it mid-batch, the test cancels the MCP request, checks staging cleanup and restarts the receiver with its original identity. It verifies the exact resume offset, BLAKE3 receipts, final bytes, a zero-byte repeat send and rejection of a second paired device outside the allowlist.
