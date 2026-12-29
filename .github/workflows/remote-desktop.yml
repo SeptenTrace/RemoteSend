@@ -37,8 +37,8 @@ jobs:
           flutter build linux --release --no-pub
           dir=build/linux/x64/release/bundle
           dbus-run-session -- xvfb-run -a python3 ../support/tests/remotesend_desktop.py "$dir"
-          tar czf RemoteSend-linux-x64.tar.gz -C "$dir" .
-          sha256sum RemoteSend-linux-x64.tar.gz > RemoteSend-linux-x64.tar.gz.sha256
+          tar czf RemoteSend-Desktop-linux-x64.tar.gz -C "$dir" .
+          sha256sum RemoteSend-Desktop-linux-x64.tar.gz > RemoteSend-Desktop-linux-x64.tar.gz.sha256
       - name: Build, verify and bundle Windows
         if: runner.os == 'Windows'
         working-directory: app
@@ -49,9 +49,9 @@ jobs:
           Copy-Item ../support/build/windows/x64/*.dll "$dir/"
           python ../support/tests/remotesend_desktop.py "$dir"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Compress-Archive -Path "$dir/*" -DestinationPath RemoteSend-windows-x64.zip
-          $hash = (Get-FileHash -Algorithm SHA256 RemoteSend-windows-x64.zip).Hash.ToLower()
-          "$hash  RemoteSend-windows-x64.zip`n" | Set-Content -NoNewline -Encoding ascii RemoteSend-windows-x64.zip.sha256
+          Compress-Archive -Path "$dir/*" -DestinationPath RemoteSend-Desktop-windows-x64.zip
+          $hash = (Get-FileHash -Algorithm SHA256 RemoteSend-Desktop-windows-x64.zip).Hash.ToLower()
+          "$hash  RemoteSend-Desktop-windows-x64.zip`n" | Set-Content -NoNewline -Encoding ascii RemoteSend-Desktop-windows-x64.zip.sha256
       - uses: actions/upload-artifact@v6
         with:
           name: remotesend-app-${{ matrix.os }}

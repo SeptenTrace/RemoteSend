@@ -20,12 +20,16 @@
 | Internet, separate networks | [Hosted Linux runner to a locked Android 14 phone](https://github.com/SeptenTrace/RemoteSend/actions/runs/52541162684). The native test receiver observed relay followed by direct on an 81,920-byte payload. A second forced-relay delivery was 106,496 bytes. Both independent SHA-256 values matched. The phone used Wi-Fi and no SIM. Temporary receiver and test invitation retired. |
 | LAN, Mac and Android native endpoints | Four files including a PNG, Unicode filename, empty file and binary, 16,394,927 bytes total. Independent SHA-256 matched. Reverse direction compared equal for 16,384,000 bytes. The phone was asleep during receiving. |
 | Interrupted transfer | 1 GiB of random data resumed at 71,303,168 bytes with a matching SHA-256. After adding bounded busy retries, a 256 MiB test resumed at 21,495,808 bytes on the first reissued command, also hash verified. |
-| 64-bit offsets | Explicit local stream regression crossed 4 GiB and resumed above the boundary. This test is opt-in due to disk usage. |
+| 64-bit offsets | The locked Android native receiver resumed a 4.25 GiB random file at 4,307,550,208 bytes. The retry sent 255,852,544 bytes. Both SHA-256 values were `41292d7e889be8f260c3693a62978543be83055dd575c3611820b3ab4c55e796`. An additional opt-in local stream regression covers this boundary. |
 | Consent and recovery | Tests cover replay, expired or cancelled invitations, one-batch manual approval, revocation, changed metadata, duplicate receipt verification, partial corruption, file collisions, unsafe paths, endpoint shutdown and exclusive profile ownership. |
 | Self-hosted relay | Iroh 1.7.0 on loopback with a dedicated test CA. Allowlisted IDs paired and transferred 2,097,355 random bytes with exact comparison. An unlisted ID was rejected. Public TLS and systemd operation on a remote host remain unverified. |
 | LAN interoperability | A regression client using LocalSend 1.17 protocol messages exercises probe, registration and upload over real mutual TLS. On macOS the original LocalSend and packaged RemoteSend ran concurrently on their separate ports, and the latter observed registration from the former. |
 | macOS | An early ad hoc build passed static signature checks but failed library validation. Fixed signing configuration and verified the DMG, mounted-app launch, LAN listener, remote service connection and shutdown. Apple Silicon tested. Intel CLI cross-compiled. |
 | Cross-platform CLI | [Linux and Windows x64 runners](https://github.com/SeptenTrace/RemoteSend/actions/runs/52539257214) built and tested the CLI. Archive hashes independently verified. |
+
+## Automated checks
+
+The merged Flutter app passed 211 tests and static analysis. Isolate tests passed 33 with five skips on this host. Rust tests include 183 original-core checks with LAN regressions, authenticated paired endpoints, native bridge lifecycle, the signaling server and a large-stream test. The optional [MCP adapter](../../integrations/mcp/README.md) has a real stdio handshake and two-profile delivery test. The [desktop workflow](https://github.com/SeptenTrace/RemoteSend/actions/runs/52541553534) checks packaged libraries and a live LAN listener on fresh runners.
 
 ## Stable release gates
 

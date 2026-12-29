@@ -29,6 +29,10 @@ A successful send returns the paired public ID, selected route, bytes sent, aver
 
 The app and CLI have separate identities. A CLI profile has one owner at a time. To receive on a computer, pair its receiving profile and enable auto-accept for the chosen peer, then keep `remotesend --json receive` running. Without that permission the headless receiver rejects the transfer. `devices` and `send` will never enable incoming file delivery. See [CLI operations and limits](docs/remotesend/CLI.md).
 
+## Give an agent a restricted outbox
+
+The [optional Codex MCP adapter](integrations/mcp/README.md) on macOS and Linux exposes only `remotesend_devices` and `remotesend_send`. Configure one outbox and an explicit allowlist of paired public IDs. The tool accepts relative paths, refuses links and identity files, and never grants receive permission. Keep the sender binary and its profile outside the outbox.
+
 ## What leaves your device
 
 Both devices must be online. [Iroh](https://docs.rs/iroh/1.7.0/iroh/) handles authenticated QUIC, direct paths, NAT traversal and encrypted relay fallback. No file is staged in a cloud account. A connection may initially use a relay while a direct path is negotiated. The route in a receipt is the final observation. It does not describe every packet.

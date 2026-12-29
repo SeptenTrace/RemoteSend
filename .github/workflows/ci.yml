@@ -92,6 +92,12 @@ jobs:
           cargo test --locked --package remotesend
           cargo build --locked --package remotesend
           python3 support/tests/remotesend_cli.py --binary target/debug/remotesend
+      - name: Verify agent tools with the real CLI
+        working-directory: integrations/mcp
+        run: |
+          python3 -m venv "$RUNNER_TEMP/remotesend-mcp"
+          "$RUNNER_TEMP/remotesend-mcp/bin/python" -m pip install -r requirements.txt
+          REMOTESEND_TEST_CLI="$GITHUB_WORKSPACE/target/debug/remotesend" "$RUNNER_TEMP/remotesend-mcp/bin/python" -B -m unittest -v
       - name: Clippy (core)
         working-directory: packages/core
         run: cargo clippy --features full --all-targets
