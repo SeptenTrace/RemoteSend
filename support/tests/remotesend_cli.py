@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Black-box RemoteSend CLI checks, using Python 3.9+ and disposable profiles.
+
+    cargo build --locked -p remotesend --release
+    python3 support/tests/remotesend_cli.py
+    python3 support/tests/remotesend_cli.py --relay-only
+
+By default both endpoints run on this host with --relay off. A non-loopback
+network interface is required. The opt-in relay smoke sends only three bytes.
+"""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import re
+import signal
+import sys
+import tempfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+
+class Failure(Exception):
+    """Only fixed diagnostics. CLI output may contain a private invitation."""
+
+
+def check(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def event(line, success=True):
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        raise Failure("Expected one JSON event on stdout") from None
+    check(isinstance(obj, dict) and obj.get("ok") is success, "Unexpected JSON result")
+    if not success:
+        check(isinstance(obj.get("error"), str) and obj["error"], "Missing error")
+    return obj
+
+
+class Profile:
+    def __init__(self, root, name, args):
+        self.inbox = root / name / "inbox"
+        self.route = "relay" if args.relay_only else "direct"
+        self.base = [
+            args.binary,
+            "--json",
+            "--name",
+            name,
+            "--home",
+            root / name / "profile",
+            "--inbox",
+            self.inbox,
+            "--relay",
+            args.relay,
+        ]
+        if args.relay_only:
+            self.base.append("--relay-only")
+
+    @classmethod
+    async def create(cls, root, name, args):
+        profile = cls(root, name, args)
+        profile.id = (await profile.run("identity"))["id"]
+        check(isinstance(profile.id, str) and profile.id, "Missing device identity")
+        return profile
+
+    @asynccontextmanager
+    async def process(self, *cmd):
+        # Never forward raw output, even for a failed command. Only pair reads
+        # stdin, so the ticket never appears in process listings or tracebacks.
+        proc = await asyncio.create_subprocess_exec(
+            *self.base,
+            *cmd,
+            stdin=asyncio.subprocess.PIPE if cmd[0] == "pair" else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            yield proc
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), 3)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+
+    async def run(self, *cmd, ticket=None, code=0):
+        async with self.process(*cmd) as proc:
+            data = (ticket + "\n").encode() if ticket is not None else None
+            stdout, _ = await proc.communicate(data)
+            check(proc.returncode == code, f"{cmd[0]} exited {proc.returncode}, expected {code}")
+            check(len(stdout.splitlines()) == 1, f"{cmd[0]} did not emit exactly one event")
+            return event(stdout, code == 0)
+
+
+async def receive_event(proc, receiver):
+    result = event(await proc.stdout.readline())
+    check(result["event"] == "receive" and result["id"] == receiver.id, "Wrong receiver")
+    return result["transfers"]
+
+
+async def online(sender, receiver):
+    status = await sender.run("devices")
+    check(len(status["peers"]) == 1, "Expected a single paired device")
+    peer = status["peers"][0]
+    check(peer["id"] == receiver.id and peer["name"] == "手机", "Lost pairing or alias")
+    check(peer["auto_accept"] is False, "Trust leaked to the opposite direction")
+    check(peer["online"] is True and peer["route"] == receiver.route, "Wrong device status or route")
+
+
+async def denied(sender, receiver, source):
+    failure = await sender.run("send", "--to", "手机", source, code=1)
+    check("denied" in failure["error"], "Expected receiver denial, not a transport failure")
+    check(not (receiver.inbox / source.name).exists(), "Unapproved file delivered")
+
+
+# Known BLAKE3 vectors exercise receipt correctness without native dependencies.
+VECTORS = {
+    b"abc": "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+    b"": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+}
+
+
+async def deliver(sender, receiver, listener, paths, *, retry=False):
+    target = "手机" if retry or receiver.route == "relay" else receiver.id
+    result = await sender.run("send", "--to", target, "--", *paths)
+    check(result["peer"] == receiver.id and result["route"] == receiver.route, "Wrong delivery route")
+    check(len(result["files"]) == len(paths), "Incomplete receipt list")
+    total = 0
+    for src, receipt in zip(paths, result["files"]):
+        data = src.read_bytes()
+        total += len(data)
+        check(receipt["name"] == src.name and receipt["size"] == len(data), "Wrong receipt")
+        check(receipt["resumed"] == (len(data) if retry else 0), "Incorrect resume offset")
+        check(re.fullmatch("[a-f0-9]{64}", receipt["blake3"]), "Malformed BLAKE3")
+        if data in VECTORS:
+            check(receipt["blake3"] == VECTORS[data], "Incorrect BLAKE3 receipt")
+        dest = receiver.inbox / src.name
+        check(dest.is_file() and not dest.is_symlink(), "Missing received file")
+        check(
+            hashlib.sha256(dest.read_bytes()).digest() == hashlib.sha256(data).digest(),
+            "Received bytes differ",
+        )
+    check(result["bytes_sent"] == (0 if retry else total), "Wrong byte count")
+    check(
+        type(result["bytes_per_second"]) is int and result["bytes_per_second"] >= 0,
+        "Missing transfer rate",
+    )
+    while True:
+        rows = await receive_event(listener, receiver)
+        check(all(row["state"] != "failed" for row in rows), "Receiver reported failure")
+        complete = [row for row in rows if row["state"] == "complete"]
+        if complete:
+            check(
+                {row["name"] for row in complete} == {p.name for p in paths}, "Incomplete receive event"
+            )
+            check(
+                all(
+                    row["peer"] == sender.id
+                    and row["direction"] == "receive"
+                    and row["route"] == receiver.route
+                    and row["done"] == row["total"]
+                    for row in complete
+                ),
+                "Wrong receiver progress",
+            )
+            return
+
+
+async def smoke(root, args):
+    route = "relay" if args.relay_only else "direct"
+    print(f"Checking {route} pairing, online status and transfer permissions", flush=True)
+    sender = await Profile.create(root, "Desktop", args)
+    receiver = await Profile.create(root, "Phone", args)
+    check(sender.id != receiver.id, "Expected distinct identities")
+    sample = root / "测试 🎴.txt"
+    sample.write_bytes(b"abc")
+    if not args.relay_only:
+        await sender.run("send", "--to", "手机", code=2)
+        await sender.run("pair", ticket="invalid-invitation", code=1)
+        await sender.run("send", "--to", "手机", sample, code=1)
+
+    flags = ["--auto-accept"] if args.relay_only else []
+    async with receiver.process("invite", "--receive", *flags) as listener:
+        invitation = event(await listener.stdout.readline())
+        check(
+            invitation["id"] == receiver.id and invitation["expires_in"] == 300,
+            "Unexpected invitation identity or lifetime",
+        )
+        ticket = invitation["ticket"]
+        check(isinstance(ticket, str) and ticket, "Missing invitation")
+        paired = await sender.run("pair", "--as", "手机", ticket=ticket)
+        check(
+            paired["id"] == receiver.id
+            and paired["name"] == "手机"
+            and paired["route"] == receiver.route,
+            "Wrong pairing result",
+        )
+        accepted = event(await listener.stdout.readline())
+        check(accepted["event"] == "paired" and len(accepted["peers"]) == 1, "Missing pairing")
+        peer = accepted["peers"][0]
+        check(
+            peer["id"] == sender.id and peer["auto_accept"] is args.relay_only,
+            "Wrong incoming permission",
+        )
+        await receive_event(listener, receiver)
+        await online(sender, receiver)
+        if args.relay_only:
+            await deliver(sender, receiver, listener, [sample])
+            return
+        replay = await sender.run("pair", ticket=ticket, code=1)
+        check("denied" in replay["error"], "Expected explicit single-use invitation denial")
+        await denied(sender, receiver, sample)
+
+    print("Checking restart, batch receipts, hashes, retries and revocation", flush=True)
+    result = await receiver.run("trust", sender.id, "--auto-accept", "true")
+    check(result["auto_accept"] is True, "Could not enable automatic reception")
+    empty = root / "empty"
+    empty.touch()
+    binary = root / "原片 01.bin"
+    binary.write_bytes(bytes(range(256)) * 8193)
+    for retry in (False, True):
+        async with receiver.process("receive", "--once") as listener:
+            await receive_event(listener, receiver)
+            await online(sender, receiver)
+            await deliver(sender, receiver, listener, [sample, empty, binary], retry=retry)
+            check(await listener.wait() == 0, "receive --once did not exit successfully")
+
+    await receiver.run("forget", sender.id)
+    blocked = root / "blocked.bin"
+    blocked.write_bytes(b"not approved")
+    async with receiver.process("receive") as listener:
+        await receive_event(listener, receiver)
+        await denied(sender, receiver, blocked)
+    check((await receiver.run("devices"))["peers"] == [], "Forgotten device persisted")
+
+
+async def main(args):
+    # Cancel through the context managers so children exit before profile cleanup.
+    task = asyncio.current_task()
+    if os.name == "posix":
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            asyncio.get_running_loop().add_signal_handler(sig, task.cancel)
+    with tempfile.TemporaryDirectory(prefix="remotesend-cli-") as folder:
+        await asyncio.wait_for(smoke(Path(folder).resolve(), args), timeout=120)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    binary = "remotesend.exe" if os.name == "nt" else "remotesend"
+    parser.add_argument("--binary", type=Path, default=Path("target/release") / binary)
+    parser.add_argument("--relay-only", action="store_true", help="Run only the opt-in network test")
+    parser.add_argument("--relay", help="off (default), or auto / a trusted HTTPS URL with --relay-only")
+    options = parser.parse_args()
+    options.relay = options.relay or ("auto" if options.relay_only else "off")
+    if options.relay_only and options.relay == "off":
+        parser.error("--relay-only requires an active relay")
+    if not options.relay_only and options.relay != "off":
+        parser.error("Pass --relay-only to opt in to network tests")
+    if not options.binary.is_file():
+        parser.error("No CLI binary found, run cargo build --release -p remotesend or specify --binary")
+    options.binary = options.binary.resolve()
+    try:
+        asyncio.run(main(options))
+    except Failure as exc:
+        sys.exit(f"FAIL: {exc}")
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        sys.exit("Interrupted")
+    except asyncio.TimeoutError:
+        sys.exit("FAIL: timed out waiting for a CLI event or exit")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        sys.exit(f"FAIL: check the executable, local network and JSON schema ({type(exc).__name__})")
+    print("PASS")
