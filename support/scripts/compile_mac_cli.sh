@@ -1,49 +1,47 @@
-VERSION=$(sed -n 's/^version: \([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p' app/pubspec.yaml)
-ARM_NAME="LocalSend-CLI-$VERSION-macos-arm-64"
-X64_NAME="LocalSend-CLI-$VERSION-macos-x86-64"
+#!/usr/bin/env bash
+# Usage: compile_mac_cli.sh [all|arm64|x64]
+# Install the desired targets with rustup target add aarch64-apple-darwin
+# x86_64-apple-darwin. An optional Developer ID and Keychain notary profile are
+# supplied with REMOTESEND_SIGN_ID and REMOTESEND_NOTARY_PROFILE.
+set -euo pipefail
+source "$(dirname "$0")/package_helpers.sh"
 
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cd "$ROOT"
+VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' packages/remotesend/Cargo.toml)
+check_version "$VERSION"
+if [[ -n "${REMOTESEND_NOTARY_PROFILE:-}" && -z "${REMOTESEND_SIGN_ID:-}" ]]; then
+  fail 'Set REMOTESEND_SIGN_ID to sign the CLI before notarization'
+fi
 
-echo
-echo "Compiling the CLI..."
-echo
-cargo build --release --package localsend-cli --target aarch64-apple-darwin
-cargo build --release --package localsend-cli --target x86_64-apple-darwin
+build_cli() {
+  local target=$1 label=$2 name binary
+  name="RemoteSend-CLI-$VERSION-macos-$label"
+  cargo build --locked --release --package remotesend --bin remotesend --target "$target"
+  mkdir "$STAGE/$name"
+  binary="$STAGE/$name/remotesend"
+  install -m 755 "${CARGO_TARGET_DIR:-target}/$target/release/remotesend" "$binary"
+  if [[ -n "${REMOTESEND_SIGN_ID:-}" ]]; then
+    codesign --force --timestamp --options runtime --sign "$REMOTESEND_SIGN_ID" "$binary"
+  else
+    codesign --force --sign - "$binary"
+  fi
+  codesign --verify --strict "$binary"
 
-# stage per-arch directories so the archived binary keeps its plain name
-rm -rf "$ARM_NAME" "$X64_NAME" "$ARM_NAME.zip" "$X64_NAME.zip" "$ARM_NAME.tar.gz" "$X64_NAME.tar.gz"
-mkdir "$ARM_NAME" "$X64_NAME"
-cp target/aarch64-apple-darwin/release/localsend-cli "$ARM_NAME/localsend-cli"
-cp target/x86_64-apple-darwin/release/localsend-cli "$X64_NAME/localsend-cli"
+  # The notarization ticket for a bare executable is fetched online by Gatekeeper.
+  if [[ -n "${REMOTESEND_NOTARY_PROFILE:-}" ]]; then
+    ditto -c -k --keepParent "$binary" "$STAGE/$name.zip"
+    xcrun notarytool submit "$STAGE/$name.zip" --wait --keychain-profile "$REMOTESEND_NOTARY_PROFILE" \
+      --output-format plist > "$STAGE/$name.plist"
+    [[ "$(plutil -extract status raw "$STAGE/$name.plist")" == Accepted ]] || fail "Notarization failed for $name"
+  fi
+  COPYFILE_DISABLE=1 tar -czf "$STAGE/$name.tar.gz" -C "$STAGE/$name" remotesend
+  publish_artifact "$STAGE/$name.tar.gz"
+}
 
-# sign the binaries
-echo
-echo "Signing the CLI..."
-echo
-SIGN_ID="Developer ID Application: Tien Do Nam (3W7H4PYMCV)"
-codesign --force --verbose --options runtime --sign "$SIGN_ID" "$ARM_NAME/localsend-cli"
-codesign --force --verbose --options runtime --sign "$SIGN_ID" "$X64_NAME/localsend-cli"
-
-# send to apple for notarization (the zip is only the submission transport)
-DEV_EMAIL=example@example.com
-APP_PASSWORD=abcd-efgh-ijkl-mnop
-TEAM_ID=3W7H4PYMCV
-
-echo
-echo "Sending to apple for notarization..."
-echo
-zip -j "$ARM_NAME.zip" "$ARM_NAME/localsend-cli"
-zip -j "$X64_NAME.zip" "$X64_NAME/localsend-cli"
-xcrun notarytool submit "$ARM_NAME.zip" --wait --apple-id $DEV_EMAIL --password "$APP_PASSWORD" --team-id "$TEAM_ID"
-xcrun notarytool submit "$X64_NAME.zip" --wait --apple-id $DEV_EMAIL --password "$APP_PASSWORD" --team-id "$TEAM_ID"
-
-# bare binaries cannot be stapled; Gatekeeper fetches the ticket online
-rm -f "$ARM_NAME.zip" "$X64_NAME.zip"
-
-# distribution tarballs; tar preserves the executable bit
-echo
-echo "Creating tar.gz archives..."
-echo
-tar -czvf "$ARM_NAME.tar.gz" -C "$ARM_NAME" localsend-cli
-tar -czvf "$X64_NAME.tar.gz" -C "$X64_NAME" localsend-cli
-rm -rf "$ARM_NAME" "$X64_NAME"
+case "${1:-all}" in
+  arm64) build_cli aarch64-apple-darwin arm-64 ;;
+  x64) build_cli x86_64-apple-darwin x86-64 ;;
+  all) build_cli aarch64-apple-darwin arm-64
+       build_cli x86_64-apple-darwin x86-64 ;;
+  *) fail 'Expected all, arm64 or x64' ;;
+esac
