@@ -14,8 +14,6 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.Settings
-import android.system.Os
-import android.system.OsConstants
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
@@ -34,6 +32,7 @@ private const val REQUEST_CODE_PICK_DIRECTORY = 1
 private const val REQUEST_CODE_PICK_DIRECTORY_PATH = 2
 private const val REQUEST_CODE_PICK_FILE = 3
 private const val REQUEST_CODE_LOCAL_NETWORK = 4
+private const val REQUEST_CODE_SAVE_REMOTE = 5
 
 // Not available as a constant in compileSdk 36.
 private const val PERMISSION_ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
@@ -41,6 +40,7 @@ private const val API_LEVEL_ANDROID_17 = 37
 
 class MainActivity : FlutterActivity() {
     private var pendingResult: MethodChannel.Result? = null
+    private val inboxExport by lazy { RemoteInboxExport(this, REQUEST_CODE_SAVE_REMOTE) }
     private var pendingPermissionResult: MethodChannel.Result? = null
 
     /// share_handler drops share intents arriving via onNewIntent while the Dart side
@@ -118,6 +118,8 @@ class MainActivity : FlutterActivity() {
 
                 "launchRemoteInboxFile" -> launchRemoteInboxFile(call, result)
 
+                "saveRemoteInboxFile" -> inboxExport.save(call.argument<String>("name"), result)
+
                 "openContentUri" -> {
                     openUri(context, call.argument<String>("uri")!!)
                     result.success(null)
@@ -187,22 +189,8 @@ class MainActivity : FlutterActivity() {
     private fun launchRemoteInboxFile(call: MethodCall, result: MethodChannel.Result) {
         val name = call.argument<String>("name")
         val share = call.argument<Boolean>("share") == true
-        if (name.isNullOrEmpty() || name == "." || name == ".." ||
-            name.equals(".remotesend-v1", ignoreCase = true) ||
-            name.any { it == '/' || it == '\\' || it.isISOControl() }
-        ) {
-            result.error("INVALID_ARGUMENT", "Expected a file name in the inbox", null)
-            return
-        }
-
         try {
-            val inbox = File(filesDir, "RemoteSend")
-            val file = File(inbox, name)
-            require(OsConstants.S_ISDIR(Os.lstat(inbox.path).st_mode))
-            val stat = Os.lstat(file.path)
-            require(OsConstants.S_ISREG(stat.st_mode) && stat.st_nlink == 1L)
-            require(file.canonicalFile.parentFile == inbox.canonicalFile)
-
+            val file = remoteInboxFile(filesDir, name)
             // Reuse the non-exported provider registered by open_file_android,
             // but limit the URI grant to the selected target and read access.
             val uri = FileProvider.getUriForFile(this, "$packageName.fileProvider.com.crazecoder.openfile", file)
@@ -402,6 +390,10 @@ class MainActivity : FlutterActivity() {
     @Override
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_CODE_SAVE_REMOTE) {
+            inboxExport.picked(resultCode, data?.data)
+            return
+        }
         if (resultCode == Activity.RESULT_CANCELED) {
             pendingResult?.error("CANCELED", "Canceled", null)
             pendingResult = null
