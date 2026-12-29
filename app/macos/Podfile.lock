@@ -13,7 +13,7 @@ PODS:
   - file_selector_macos (0.0.1):
     - FlutterMacOS
   - FlutterMacOS (1.0.0)
-  - gal (1.0.0):
+  - gal (3.0.1):
     - Flutter
     - FlutterMacOS
   - in_app_purchase_storekit (0.0.1):
@@ -143,7 +143,7 @@ SPEC CHECKSUMS:
   file_picker: 7584aae6fa07a041af2b36a2655122d42f578c1a
   file_selector_macos: 9e9e068e90ebee155097d00e89ae91edb2374db7
   FlutterMacOS: d0db08ddef1a9af05a5ec4b724367152bb0500b1
-  gal: baecd024ebfd13c441269ca7404792a7152fde89
+  gal: 49b4e48d0ffca13a414561eff9716a990c6260b6
   in_app_purchase_storekit: 22cca7d08eebca9babdf4d07d0baccb73325d3c8
   network_info_plus: 21d1cd6a015ccb2fdff06a1fbfa88d54b4e92f61
   open_file_mac: 76f06c8597551249bdb5e8fd8827a98eae0f4585

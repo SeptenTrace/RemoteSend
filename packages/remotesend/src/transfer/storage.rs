@@ -178,7 +178,7 @@ async fn locked(path: &Path) -> Result<File> {
     ensure!(meta.is_file(), "invalid private state file");
     private(&meta)?;
     let file = file.into_std().await;
-    file.try_lock().context("file already being received")?;
+    crate::store::exclusive(&file).context("file already being received")?;
     Ok(File::from_std(file))
 }
 

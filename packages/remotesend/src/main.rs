@@ -1,0 +1,266 @@
+//! CLI for scripts and interactive use. stdout is reserved for results.
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand};
+use remotesend::{Config, Node};
+use serde_json::{Value, json};
+use std::{io::Write, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+use tokio::time::{Instant, sleep};
+
+#[derive(Parser)]
+#[command(version, about = "Send original files to a paired RemoteSend device")]
+struct Args {
+    /// Dedicated identity and device database
+    #[arg(long, env = "REMOTESEND_HOME", global = true)]
+    home: Option<PathBuf>,
+    /// Receiver directory (defaults to Downloads/RemoteSend)
+    #[arg(long, env = "REMOTESEND_INBOX", global = true)]
+    inbox: Option<PathBuf>,
+    /// Local display name shared during pairing
+    #[arg(
+        long,
+        env = "REMOTESEND_NAME",
+        global = true,
+        default_value = "RemoteSend CLI"
+    )]
+    name: String,
+    /// auto: public Iroh discovery/relays, off: direct only, or a private HTTPS URL
+    #[arg(long, env = "REMOTESEND_RELAY", global = true, default_value = "auto")]
+    relay: String,
+    /// Disable UDP paths to check actual relay connectivity
+    #[arg(long, global = true)]
+    relay_only: bool,
+    /// Emit one JSON object per event, with a non-zero exit code on failure
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+#[derive(Subcommand)]
+enum Cmd {
+    /// Print this profile's public device ID
+    Identity,
+    /// Show a one-use invitation and wait up to five minutes for pairing
+    Invite {
+        #[arg(long)]
+        auto_accept: bool,
+        /// Remain available for incoming files after pairing
+        #[arg(long)]
+        receive: bool,
+        #[arg(long)]
+        qr: bool,
+    },
+    /// Redeem a private invitation (omit it to read from stdin)
+    Pair {
+        ticket: Option<String>,
+        #[arg(long = "as", default_value = "")]
+        alias: String,
+        #[arg(long)]
+        auto_accept: bool,
+    },
+    /// Probe paired devices and print their online status
+    Devices,
+    /// Send one or more files and wait for verified receipts
+    Send {
+        #[arg(long)]
+        to: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Listen until interrupted. Only devices with auto-accept can deliver unattended.
+    Receive {
+        #[arg(long)]
+        once: bool,
+    },
+    /// Change whether this paired device can deliver without confirmation
+    Trust {
+        peer: String,
+        #[arg(long,action=clap::ArgAction::Set)]
+        auto_accept: bool,
+    },
+    /// Remove a paired public key and its receive permission
+    Forget { peer: String },
+}
+fn emit(json_mode: bool, mut data: Value) {
+    data["ok"] = json!(true);
+    if json_mode {
+        println!("{data}");
+    } else if let Some(t) = data["ticket"].as_str() {
+        println!("{t}");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&data).unwrap());
+    }
+    let _ = std::io::stdout().flush();
+}
+
+async fn listen(node: &Arc<Node>, json_mode: bool, once: bool) -> Result<()> {
+    let mut previous = Value::Null;
+    loop {
+        let status = node.status();
+        for p in status["pending"].as_array().unwrap() {
+            // Non-interactive listeners fail closed without holding up the sender.
+            if let Some(id) = p["id"].as_str() {
+                let _ = node.decide(id, false);
+            }
+        }
+        let rows = &status["transfers"];
+        if *rows != previous {
+            emit(
+                json_mode,
+                json!({"event":"receive","transfers":rows,"inbox":status["inbox"],"id":status["id"]}),
+            );
+            previous = rows.clone();
+            if once
+                && rows
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["state"] == "complete")
+            {
+                return Ok(());
+            }
+        }
+        tokio::select! {
+            result=tokio::signal::ctrl_c()=>{result?;return Ok(())},
+            _=sleep(Duration::from_millis(500))=>{}
+        }
+    }
+}
+
+async fn run(args: &Args, node: &Arc<Node>) -> Result<()> {
+    let j = args.json;
+    let output = match &args.cmd {
+        Cmd::Identity => json!({"id":node.id().to_string(),"name":node.config.name}),
+        Cmd::Invite {
+            auto_accept,
+            receive,
+            qr,
+        } => {
+            let result = node.invite(*auto_accept).await?;
+            if *qr {
+                let code = qrcode::QrCode::new(result["ticket"].as_str().unwrap())?;
+                eprintln!(
+                    "{}",
+                    code.render::<qrcode::render::unicode::Dense1x2>()
+                        .quiet_zone(true)
+                        .build()
+                );
+            }
+            emit(j, result);
+            let start = Instant::now();
+            while node.inviting() {
+                tokio::select! {
+                    r=tokio::signal::ctrl_c()=>{r?;bail!("invitation cancelled")},
+                    _=sleep(Duration::from_millis(200))=>{}
+                }
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(300),
+                "invitation expired"
+            );
+            // Give the new peer time to receive its durable acknowledgement.
+            sleep(Duration::from_millis(450)).await;
+            let result = json!({"event":"paired","peers":node.status()["peers"]});
+            if *receive {
+                emit(j, result);
+                return listen(node, j, false).await;
+            }
+            result
+        }
+        Cmd::Pair {
+            ticket,
+            alias,
+            auto_accept,
+        } => {
+            let mut input = String::new();
+            if ticket.is_none() {
+                std::io::stdin().read_line(&mut input)?;
+            }
+            node.pair(ticket.as_deref().unwrap_or(&input), alias, *auto_accept)
+                .await?
+        }
+        Cmd::Devices => {
+            node.refresh().await;
+            node.status()
+        }
+        Cmd::Send { to, files } => {
+            let start = Instant::now();
+            let mut result = node.send(to, files).await?;
+            let bytes: u64 = result["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["size"].as_u64().unwrap() - f["resumed"].as_u64().unwrap())
+                .sum();
+            result["bytes_sent"] = json!(bytes);
+            result["bytes_per_second"] =
+                json!((bytes as f64 / start.elapsed().as_secs_f64()) as u64);
+            result
+        }
+        Cmd::Receive { once } => return listen(node, j, *once).await,
+        Cmd::Trust { peer, auto_accept } => {
+            node.change(peer, Some(*auto_accept))?;
+            json!({"peer":peer,"auto_accept":auto_accept})
+        }
+        Cmd::Forget { peer } => {
+            node.change(peer, None)?;
+            json!({"forgotten":peer})
+        }
+    };
+    emit(j, output);
+    Ok(())
+}
+async fn execute(args: &Args) -> Result<()> {
+    let home = args
+        .home
+        .clone()
+        .or_else(|| dirs::config_dir().map(|d| d.join("RemoteSend-CLI")))
+        .context("specify --home")?;
+    let inbox = args
+        .inbox
+        .clone()
+        .or_else(|| dirs::download_dir().map(|d| d.join("RemoteSend")))
+        .unwrap_or_else(|| home.join("Inbox"));
+    let offline = matches!(
+        args.cmd,
+        Cmd::Identity | Cmd::Trust { .. } | Cmd::Forget { .. }
+    );
+    let config = Config {
+        home: std::path::absolute(home)?,
+        inbox: std::path::absolute(inbox)?,
+        name: args.name.clone(),
+        relay: Some(if offline {
+            "off".into()
+        } else {
+            args.relay.clone()
+        }),
+        relay_only: !offline && args.relay_only,
+    };
+    let node = Node::start(config, false).await?;
+    let outcome = run(args, &node).await;
+    node.close().await;
+    outcome
+}
+#[tokio::main(worker_threads = 3)]
+async fn main() -> ExitCode {
+    let args = match Args::try_parse() {
+        Ok(a) => a,
+        Err(e) if e.use_stderr() && std::env::args().any(|a| a == "--json") => {
+            println!(
+                "{}",
+                json!({"ok":false,"error":"invalid arguments, see remotesend --help"})
+            );
+            return ExitCode::from(2);
+        }
+        Err(e) => e.exit(),
+    };
+    if let Err(error) = execute(&args).await {
+        if args.json {
+            println!("{}", json!({"ok":false,"error":format!("{error:#}")}));
+        } else {
+            eprintln!("RemoteSend: {error:#}");
+        }
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}

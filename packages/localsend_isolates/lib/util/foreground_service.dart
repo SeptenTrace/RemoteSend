@@ -21,6 +21,22 @@ class ForegroundService {
     onError: (e, st) => _logger.warning('Foreground service operation failed', e, st),
   );
 
+  static bool _remote = false;
+  static bool _lanActive = false;
+  static String _idleText = '';
+
+  /// The receive endpoint holds its own lease independently of LAN transfers.
+  static void setRemoteListening(bool value, {required bool chinese}) {
+    _remote = value;
+    _idleText = chinese ? '正在等待已配对设备' : 'Listening for paired devices';
+    if (_lanActive) return;
+    if (value) {
+      _start(channelName: 'RemoteSend', title: 'RemoteSend', text: _idleText);
+    } else {
+      _stop();
+    }
+  }
+
   static bool _initialized = false;
   static bool _running = false;
   static DateTime? _lastUpdate;
@@ -53,6 +69,11 @@ class ForegroundService {
     required String title,
     required String text,
   }) {
+    _lanActive = true;
+    _start(channelName: channelName, title: title, text: text);
+  }
+
+  static void _start({required String channelName, required String title, required String text}) {
     if (!_isSupported) {
       return;
     }
@@ -70,7 +91,7 @@ class ForegroundService {
 
       final result = await FlutterForegroundTask.startService(
         serviceId: _serviceId,
-        serviceTypes: const [ForegroundServiceTypes.dataSync],
+        serviceTypes: _remote ? const [ForegroundServiceTypes.connectedDevice] : const [ForegroundServiceTypes.dataSync],
         notificationTitle: title,
         notificationText: text,
       );
@@ -123,6 +144,15 @@ class ForegroundService {
 
   /// Stops the service and removes the notification. Does nothing if it is not running.
   static void stop() {
+    _lanActive = false;
+    if (_remote) {
+      updateNotification(title: 'RemoteSend', text: _idleText);
+      return;
+    }
+    _stop();
+  }
+
+  static void _stop() {
     if (!_isSupported) {
       return;
     }

@@ -80,7 +80,11 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private external fun installRemoteContext(application: Context): Boolean
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        System.loadLibrary("rust_lib_localsend_app")
+        check(installRemoteContext(applicationContext)) { "RemoteSend Android network context unavailable" }
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,

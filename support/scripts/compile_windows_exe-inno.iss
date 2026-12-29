@@ -12,7 +12,7 @@
 #endif
 
 #define MyAppName "RemoteSend"
-#define MyAppVersion "1.19.2"
+#define MyAppVersion "0.1.0"
 #define MyAppPublisher "SeptenTrace"
 #define MyAppURL "https://github.com/SeptenTrace/RemoteSend"
 #define MyAppExeName "remotesend_app.exe"

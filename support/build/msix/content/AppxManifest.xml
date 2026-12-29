@@ -21,7 +21,7 @@
         xmlns:com2="http://schemas.microsoft.com/appx/manifest/com/windows10/2" 
         xmlns:com3="http://schemas.microsoft.com/appx/manifest/com/windows10/3" 
         IgnorableNamespaces="uap3 desktop">
-  <Identity Name="io.github.septentrace.remotesend" Version="1.19.2.0"
+  <Identity Name="io.github.septentrace.remotesend" Version="0.1.0.0"
             Publisher="CN=SeptenTrace" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>RemoteSend MSIX Helper</DisplayName>
