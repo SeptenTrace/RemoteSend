@@ -1,0 +1,25 @@
+# For iroh-relay 1.7.0. Copy to /etc/remotesend-relay/relay.toml.
+# Replace the DNS name and add the public IDs of BOTH clients before starting.
+# An empty list denies everyone. Omitting access entirely would permit everyone.
+access.allowlist = []
+relay_urls = ["https://relay.example.com/"]
+min_protocol_version = "iroh-relay-v3"
+
+enable_relay = true
+enable_quic_addr_discovery = true
+http_bind_addr = "127.0.0.1:18080"
+enable_metrics = true
+metrics_bind_addr = "127.0.0.1:19090"
+key_cache_capacity = 4096
+
+[limits.client.rx]
+# Each connection may send 8 MiB/s into the relay with a 1 MiB burst.
+bytes_per_second = 8388608
+max_burst_bytes = 1048576
+
+[tls]
+cert_mode = "Manual"
+https_bind_addr = "0.0.0.0:443"
+quic_bind_addr = "0.0.0.0:7842"
+manual_cert_path = "/etc/remotesend-relay/fullchain.pem"
+manual_key_path = "/etc/remotesend-relay/privkey.pem"

@@ -1,0 +1,37 @@
+[Unit]
+Description=RemoteSend private Iroh relay
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=90
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=remotesend-relay
+Group=remotesend-relay
+Environment=RUST_LOG=warn
+ExecStartPre=/usr/bin/python3 -I /usr/local/libexec/remotesend-relay-check /etc/remotesend-relay/relay.toml
+ExecStart=/usr/local/bin/iroh-relay --config-path /etc/remotesend-relay/relay.toml
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+LimitNOFILE=16384
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
