@@ -27,6 +27,18 @@
 | macOS | An early ad hoc build passed static signature checks but failed library validation. Fixed signing configuration and verified the DMG, mounted-app launch, LAN listener, remote service connection and shutdown. Apple Silicon tested. Intel CLI cross-compiled. |
 | Cross-platform CLI | [Linux and Windows x64 runners](https://github.com/SeptenTrace/RemoteSend/actions/runs/52539257214) built and tested the CLI. Archive hashes independently verified. |
 
+## Installed-app checks
+
+* **Android 14, arm64.** A locally signed release APK passed the package ID, signer, ABI and 16 KiB ZIP alignment checks. An early package advertised plugin-only architectures. The packaging check now rejects that build, and the corrected APK contains only complete arm64 libraries.
+* **Screen off.** With the app behind the launcher, Android reported a connected-device foreground service and a sleeping display. A Mac CLI batch of three files (PNG, Unicode document and an empty file), a 256 MiB random file and a forced-relay PNG all matched independent SHA-256 values. The 256 MiB direct sample averaged 22,356,753 payload bytes per second on that run. This does not measure carrier performance.
+* **Resume in the signed app.** The locked phone received a 4,563,402,752-byte file. After deliberately stopping the sender beyond 4 GiB, the next command reused 4,298,375,168 bytes and sent only 265,027,584. The phone and Mac both produced the SHA-256 recorded in the 64-bit offset test. The [repeatable verifier](../../support/tests/remotesend_android.py) also passed for 128 MiB with an interruption after 24 MiB.
+* **Forced idle.** Both Android idle modes were disabled on this test ROM. During a temporary deep-idle test, the controller reported `IDLE` before and after a direct 32-byte transfer and its independent SHA-256 check. Original settings were restored. This short test does not cover overnight standby or vendor-specific background limits.
+* **Internet to the installed app.** [Hosted Linux sender to Android APK](https://github.com/SeptenTrace/RemoteSend/actions/runs/52545650033) delivered 81,920 and 106,496 bytes with the phone locked. Both runs ended on a relay. Both SHA-256 values matched. The temporary peer was unpaired and the one-use secret removed. Only the original Mac sender remained trusted.
+* **Upgrade and export.** Installing the corrected APK over the original retained the public key, receive grant, private inbox and automatic service startup on launch. A 256 MiB copy in Downloads matched the source hash. Two exports of the same PNG had distinct names and equal content.
+* **Agent.** A configured Codex stdio server listed only the allowlisted phone. MCP calls delivered a 10,897-byte PNG and a 3,871,083-byte 1080p MP4 to the locked app. Both independent SHA-256 checks matched.
+* **LocalSend.** The original Mac application discovered the Android RemoteSend instance on its separate port. The full 19-byte test message appeared on the phone. The LAN upload regression separately verifies file bytes over mTLS.
+* **Desktop packages.** [Linux and Windows x64 GUI builds](https://github.com/SeptenTrace/RemoteSend/actions/runs/52543553645) both loaded the packaged Rust bridge, launched the app and verified the listener. [CLI builds](https://github.com/SeptenTrace/RemoteSend/actions/runs/52542631688) passed the paired transfer tests. Full desktop interaction still needs user testing.
+
 ## Automated checks
 
 The merged Flutter app passed 211 tests and static analysis. Isolate tests passed 33 with five skips on this host. Rust tests include 183 original-core checks with LAN regressions, authenticated paired endpoints, native bridge lifecycle, the signaling server and a large-stream test. The optional [MCP adapter](../../integrations/mcp/README.md) has a real stdio handshake and two-profile delivery test. The [desktop workflow](https://github.com/SeptenTrace/RemoteSend/actions/runs/52541553534) checks packaged libraries and a live LAN listener on fresh runners.
@@ -35,10 +47,10 @@ The merged Flutter app passed 211 tests and static analysis. Isolate tests passe
 
 - [x] Real Internet test with two different networks, direct and forced relay, independently checked bytes.
 - [x] Paired identity, approval, revocation, interruption, duplicate, malicious filename and large-offset tests.
-- [ ] Install and verify the signed Android app with screen off, re-entry, export and unattended delivery.
+- [x] Install and verify the signed Android app with screen off, re-entry, export and unattended delivery.
 - [ ] Test Wi-Fi to cellular and back during a large transfer. Check carrier NAT, long idle, device sleep policy and reconnect after the receiving process is killed.
 - [ ] Verify packaged Windows, Linux and iOS behavior on the corresponding platforms. Check share extensions, URI handling, accessibility and update paths.
 - [ ] Complete independent dependency, transport and signing review. Provision production relay capacity and document its availability and privacy commitments.
-- [ ] Test production signing, notarization, installer upgrade and rollback. Keep pre-release signing material outside version control.
+- [ ] Rebuild distributable artifacts on clean workers, check for local paths, test production signing, notarization, installer upgrade and rollback. Keep pre-release signing material outside version control.
 
 See the [build and test guide](BUILD.md), [CLI contract](CLI.md), [architecture](DESIGN.md) and [self-hosted relay guide](RELAY.md).

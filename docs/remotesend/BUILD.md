@@ -34,3 +34,18 @@ From the repository root, set `REMOTESEND_DIST` to an output directory if desire
 Use a disposable receiver with a fresh private directory and an empty inbox. Do not reuse a personal profile. Run `remotesend --home /private/test/profile --inbox /private/test/inbox --json invite --auto-accept --receive` and keep the process running. Give the five-minute invitation to the repository's Actions secret `REMOTESEND_TEST_INVITATION` through a private prompt or stdin. Never use a workflow input for the ticket.
 
 Dispatch [the Internet smoke test](../../.github/workflows/remote-wan.yml) on a trusted main branch after the CLI workflow succeeds. It uses the latest successful main Linux CLI artifact, pairs once and sends two deterministic payloads from a hosted runner. It reports route, size and SHA-256. Compare both files on the receiver with `sha256sum remotesend-*.bin` or `shasum -a 256 remotesend-*.bin`. Remove the temporary secret, stop the receiver and retire its disposable identity. This check exercises a separate Internet connection. A carrier transition requires a SIM-equipped device.
+
+## Repeat the screen-off Android check
+
+The production app does not need root or USB. The optional [lab verifier](../../support/tests/remotesend_android.py) uses an authorized rooted Android device in user 0 solely to measure private staging and independently hash the received file. It reads the public peer database to verify the sender has an existing grant. It never reads the phone's private key or changes the grant.
+
+1. Install the APK. Pair the phone to the test CLI and enable auto-accept on the phone for this sender. Verify the full phone ID against the phone's **Remote** page.
+2. Use an isolated test profile if possible. Ensure a direct path exists and no other transfer will run during measurement. Leave at least the sample size plus 1 GiB free on both endpoints. Return to the phone's home screen and lock it.
+3. Set `SERIAL` to the adb serial and `PHONE_ID` to the verified public ID. Run the small sample first. The second command generates 4.25 GiB of random data and intentionally interrupts after 4 GiB.
+
+```sh
+python3 support/tests/remotesend_android.py --serial "$SERIAL" --device "$PHONE_ID"
+python3 support/tests/remotesend_android.py --serial "$SERIAL" --device "$PHONE_ID" --mib 4352 --interrupt 4096
+```
+
+Only the sender process is interrupted. A retry must report a verified prefix at or above the requested boundary. The test checks the receipt, compares independently computed SHA-256 values and samples the device's sleep state. The unique sample remains in the receiving app's inbox. Use this only on a test device. It does not test cellular connectivity or a full Android Doze cycle.
