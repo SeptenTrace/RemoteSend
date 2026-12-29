@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/widgets.dart';
 import 'package:localsend_app/util/native/directories.dart';
 import 'package:localsend_isolates/remote.dart';
+import 'package:logging/logging.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -120,6 +121,12 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
 
   final Future<RemoteMap> Function(RemoteMap) _command;
   final Future<RemotePaths> Function() _getPaths;
+  final Stream<void> Function()? _networkChanges;
+  StreamSubscription<void>? _networkListener;
+  Timer? _networkDebounce;
+  Object? _networkHint;
+  bool _networkAgain = false;
+  bool _detached = false;
   RemoteStatus? status;
   String name = '';
   String relay = '';
@@ -146,9 +153,11 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
   RemoteSession({
     Future<RemoteMap> Function(RemoteMap) command = remoteCommand,
     Future<RemotePaths> Function() getPaths = _paths,
+    Stream<void> Function()? networkChanges,
     this.onNewRequest,
     this.onReceived,
   }) : _command = command,
+       _networkChanges = networkChanges,
        _getPaths = getPaths {
     WidgetsBinding.instance.addObserver(this);
   }
@@ -225,7 +234,9 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
     final paths = await _getPaths();
     if (_disposed) return;
     final result = await _command({'op': 'start', 'name': name, 'home': paths.home, 'inbox': paths.inbox, if (relay.isNotEmpty) 'relay': relay});
+    if (_disposed) return;
     status = RemoteStatus(result);
+    _watchNetwork();
     _hadRelay = status!.relayConnected;
     error = null;
     _schedule();
@@ -236,6 +247,7 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
     // An explicit stop always wins, even if persisting that preference fails.
     _restartAllowed = false;
     _epoch++;
+    _stopWatchingNetwork();
     _timer?.cancel();
     changing = true;
     _publish();
@@ -288,6 +300,7 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
       if (!current()) return;
       error = null;
       if (result['running'] == false) {
+        _stopWatchingNetwork();
         status = null;
         await _recover();
       } else {
@@ -320,12 +333,86 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  // A network hint is best effort. A missing plugin or a stopped node must not
+  // interrupt reception, replace a transfer error or trigger a listener restart.
+  static void _networkError(Object error, StackTrace trace) {
+    Logger('RemoteSession').fine('Network change notification unavailable', error, trace);
+  }
+
+  void _watchNetwork() {
+    final changes = _networkChanges;
+    if (changes == null || _networkListener != null || _disposed || _detached || status == null) return;
+    try {
+      _networkListener = changes().listen(
+        (_) => _queueNetworkChange(),
+        onError: _networkError,
+        onDone: () => _networkListener = null,
+      );
+    } catch (e, trace) {
+      _networkError(e, trace);
+    }
+  }
+
+  void _queueNetworkChange() {
+    if (_disposed || _detached || status == null || _networkChanges == null) return;
+    _networkDebounce?.cancel();
+    // Android can report a lost network 500 ms after the new one is available.
+    _networkDebounce = Timer(const Duration(milliseconds: 600), _notifyNetworkChange);
+  }
+
+  Future<void> _notifyNetworkChange() async {
+    if (_disposed || _detached || status == null) return;
+    if (_networkHint != null) {
+      _networkAgain = true;
+      return;
+    }
+    final hint = _networkHint = Object();
+    try {
+      // Do not use run(): it also polls status and would wake the background UI.
+      await _command({'op': 'network_change'});
+    } catch (e, trace) {
+      _networkError(e, trace);
+    } finally {
+      // An old node can finish after the user has stopped and re-enabled it.
+      if (identical(_networkHint, hint)) {
+        _networkHint = null;
+        if (_networkAgain) {
+          _networkAgain = false;
+          _queueNetworkChange();
+        }
+      }
+    }
+  }
+
+  void _stopWatchingNetwork() {
+    _networkDebounce?.cancel();
+    _networkHint = null;
+    _networkAgain = false;
+    final listener = _networkListener;
+    _networkListener = null;
+    if (listener != null) unawaited(listener.cancel().catchError(_networkError));
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _paused = state == AppLifecycleState.paused || state == AppLifecycleState.detached || state == AppLifecycleState.hidden;
-    if (_paused) {
+    if (_disposed) return;
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden || state == AppLifecycleState.detached) {
+      // The native receiver stays active in the background. Only pause UI polling.
+      _paused = true;
       _timer?.cancel();
+      if (state == AppLifecycleState.detached) {
+        _detached = true;
+        _stopWatchingNetwork();
+      }
     } else if (state == AppLifecycleState.resumed) {
+      _detached = false;
+      // Android may suppress background callbacks. Recover even if the radio
+      // type did not change, for example after roaming between Wi-Fi networks.
+      if (_paused && _restartAllowed && !changing) {
+        _watchNetwork();
+        _queueNetworkChange();
+      }
+      _paused = false;
       unawaited(refresh());
     }
   }
@@ -333,6 +420,7 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void dispose() {
     _disposed = true;
+    _stopWatchingNetwork();
     _timer?.cancel();
     inboxRevision.dispose();
     WidgetsBinding.instance.removeObserver(this);

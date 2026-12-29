@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:desktop_drop/desktop_drop.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:localsend_app/config/init.dart';
 import 'package:localsend_app/config/theme.dart';
@@ -67,7 +69,12 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with Refena {
   bool _dragAndDropIndicator = false;
-  late final _remote = RemoteSession(onNewRequest: _notifyRemote, onReceived: _notifyReceived);
+  late final _remote = RemoteSession(
+    onNewRequest: _notifyRemote,
+    onReceived: _notifyReceived,
+    // Subscribe to Android's transport events, independent of LAN interface filters and IPv4 addresses.
+    networkChanges: defaultTargetPlatform == TargetPlatform.android ? () => Connectivity().onConnectivityChanged : null,
+  );
 
   void _notifyReceived(String inbox) {
     if (!mounted || ModalRoute.of(context)?.isCurrent != true || _remote.status?.pending.isNotEmpty == true) return;
