@@ -1,6 +1,13 @@
 # RemoteSend development log
 
-**0.1.0 preview · 2026-12-29.** The scope below records what each test actually covered. A successful build alone does not establish device compatibility.
+**0.1.1 preview · 2026-12-30.** The scope below records what each test actually covered. A successful build alone does not establish device compatibility.
+
+## IPv6 preview · 0.1.1
+
+* **Upgrade with a stale IPv6 port.** A paired Android 14 device still had two of its original IPv6 addresses, but none of the old IPv6 ports belonged to the running app. Strict IPv6 timed out. Installing build 2 over build 1 preserved pairing and the receive grant. The next automatic probe began on IPv4 and finished on IPv6. An independent process then reached the device using only IPv6. A second in-place install preserved both UDP ports.
+* **Locked phone on Wi-Fi.** With IPv4, discovery and relays disabled on the sender, a Mac transferred 67,119,761 bytes in two files to the Android app. Both independent SHA-256 checks matched. The installed MCP adapter separately delivered a 10,897-byte PNG through strict IPv6 while the display was asleep. The sender reported IPv6 at setup, payload start and completion. The on-device SHA-256 matched.
+* **Cellular status.** A separate paired handset answered one automatic probe that began on a relay and ended on direct IPv4. Its network type was unconfirmed during that probe. A subsequent small transfer returned no verified receipt. The earlier confirmed 5G delivery used a relay. Direct IPv6 on 5G and an in-flight Wi-Fi to cellular handoff remain open.
+* **Regression tests.** Android lifecycle tests cover switching networks, background and resume, plugin errors and stopping during a notification. CLI tests exercise direct IPv4 or IPv6, strict IPv6, and a separate public relay-only run. Control-message compatibility, port conflicts, hint validation, cancellation and per-file route history are covered in Rust.
 
 ## Implementation
 
@@ -44,7 +51,7 @@
 
 ## Automated checks
 
-The merged Flutter app passed 211 tests and static analysis. Isolate tests passed 33 with five skips on this host. Rust tests include 183 original-core checks with LAN regressions, authenticated paired endpoints, native bridge lifecycle, the signaling server and a large-stream test. The optional [MCP adapter](../../integrations/mcp/README.md) passed eight checks including real stdio, rejection of an unlisted paired device, cancellation cleanup and interrupted batch recovery. [CI verified the MCP tests on Linux](https://github.com/SeptenTrace/RemoteSend/actions/runs/52549354596). The [desktop workflow](https://github.com/SeptenTrace/RemoteSend/actions/runs/52543553645) checks packaged libraries and a live LAN listener on fresh runners.
+The merged Flutter app passed 220 tests and static analysis. Isolate tests passed 33 with five skips on this host. Rust tests include 183 original-core checks with LAN regressions, authenticated paired endpoints, native bridge lifecycle, the signaling server and a large-stream test. The optional [MCP adapter](../../integrations/mcp/README.md) passed 13 checks including real stdio, rejection of an unlisted paired device, cancellation cleanup and interrupted batch recovery. [Earlier Linux CI for the MCP adapter](https://github.com/SeptenTrace/RemoteSend/actions/runs/52549354596). The [desktop workflow](https://github.com/SeptenTrace/RemoteSend/actions/runs/52543553645) checks packaged libraries and a live LAN listener on fresh runners.
 
 ## Stable release gates
 
@@ -53,6 +60,8 @@ The merged Flutter app passed 211 tests and static analysis. Isolate tests passe
 - [x] Install and verify the signed Android app with screen off, re-entry, export and unattended delivery.
 - [x] Interrupt the receiving process, relaunch the signed app and confirm a retry uses the saved prefix.
 - [x] Pair a physical Android phone and deliver a verified file over 5G through the agent adapter.
+- [x] Verify a signed Android upgrade, stable IPv6 ports and a strict IPv6-only transfer to a sleeping phone on Wi-Fi.
+- [ ] Verify direct IPv6 with the receiving phone confirmed on cellular and Wi-Fi disabled.
 - [ ] Test Wi-Fi to cellular and back during a large transfer. Check carrier NAT, overnight idle and multiple Android vendors' sleep policies.
 - [ ] Verify packaged Windows, Linux and iOS behavior on the corresponding platforms. Check share extensions, URI handling, accessibility and update paths.
 - [ ] Complete independent dependency, transport and signing review. Provision production relay capacity and document its availability and privacy commitments.

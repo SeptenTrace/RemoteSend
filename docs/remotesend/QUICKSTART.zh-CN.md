@@ -1,6 +1,6 @@
 # 在家用电脑把原文件发到手机
 
-RemoteSend 0.1.0 是预览版。手机和电脑都要在线。附近设备可沿用 LocalSend 的“接收”和“发送”页面，跨网传输需要两端安装 RemoteSend。设备用公钥识别，换 Wi-Fi、改 IP 或重启应用后仍保留配对关系。
+RemoteSend 0.1.1 是预览版。手机和电脑都要在线。附近设备可沿用 LocalSend 的“接收”和“发送”页面，跨网传输需要两端安装 RemoteSend。设备用公钥识别，换 Wi-Fi、改 IP 或重启应用后仍保留配对关系。
 
 ## 第一次配对
 
@@ -27,7 +27,20 @@ CLI 只在命令运行时联网。两次发送之间，手机上看到“Codex M
 
 命令退出码为零且 `ok` 为真代表收件端已校验并保存这一批文件。`route` 表示完成时观察到的路径，`direct` 是直连，`relay` 是加密中继。传输途中可能切换。每份文件的 `name` 是实际保存名，`size` 是原文件字节数，`resumed` 是本次复用了多少字节，`blake3` 是校验值。断线后用相同命令重发，已有的完整文件和通过校验的前缀会被复用。
 
-如果希望限制 Agent 可以发送的文件范围，可按 [Codex MCP 配置说明](../../integrations/mcp/README.md) 指定独立发件目录和允许的完整设备 ID。MCP 只能列出获准设备并发送该目录里的普通文件。设备名和收到的文件名只当作数据处理。
+如果希望限制 Agent 可以发送的文件范围，可按 [Codex MCP 配置说明](../../integrations/mcp/README.md) 指定独立发件目录和允许的完整设备 ID。MCP 可以列出和探测获准设备，发送范围限于该目录里的普通文件。设备名和收到的文件名只当作数据处理。
+
+## 测试 Wi-Fi 和 5G 直连
+
+两端建议升级到 0.1.1，覆盖安装可保留原配对。手机切到 5G 后，保持跨网接收开启。先用自动模式，让已配对的两端刷新 IPv6 地址并尝试打洞。第二条命令只允许 IPv6，禁用 IPv4 和中继。两条命令都不会发文件或弹出收件请求。
+
+```sh
+remotesend --json probe --to Phone --wait 6
+remotesend --json probe --to Phone --ipv6-only
+```
+
+看到 `route=direct` 且 `path=ipv6`，说明采样时选中了 IPv6 直连。若 `initial_path=relay`、`path=ipv6`，说明开始时用过中继，随后升级到 IPv6。发送回执里的 `payload_path` 表示开始发送第一段新文件内容时的路径，整批无需重传时为 `null`。这些字段无法判断手机用的是 5G 还是 Wi-Fi。
+
+严格模式需要已知的 IPv6 地址和可达的 UDP 端口。地址过期、运营商过滤或缺少中继协调都可能导致超时。日常发送建议保持自动模式。需要确保文件只走 IPv6 时，可用 `remotesend --json send --to Phone --ipv6-only -- ./photo.png`，也可以让 Codex 通过 MCP 设置 `ipv6_only=true`。
 
 ## 在手机上找文件
 

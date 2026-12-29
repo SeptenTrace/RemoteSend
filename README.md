@@ -2,7 +2,7 @@
 
 Send an original file from a computer to a phone, even when they are on different networks. Use the familiar nearby sharing flow from [LocalSend](https://github.com/localsend/localsend), or pair once and tell an agent which device should receive a file.
 
-**0.1.0 preview** · [中文指南](docs/remotesend/QUICKSTART.zh-CN.md) · [Test results and release gates](docs/remotesend/PROGRESS.md) · [Build instructions](docs/remotesend/BUILD.md) · [Self-host a relay](docs/remotesend/RELAY.md)
+**0.1.1 preview** · [中文指南](docs/remotesend/QUICKSTART.zh-CN.md) · [Test results and release gates](docs/remotesend/PROGRESS.md) · [Build instructions](docs/remotesend/BUILD.md) · [Self-host a relay](docs/remotesend/RELAY.md)
 
 The preview targets macOS and Android first. It runs alongside LocalSend. The apps use separate IDs, preferences, keys and listening ports. Nearby sharing remains available with Internet features off. Use **Receive** and **Send** for LocalSend-compatible LAN sharing. Use **Remote** for paired transfers on any reachable network.
 
@@ -22,6 +22,7 @@ remotesend --name "Home Mac" invite
 
 ```sh
 remotesend --json devices
+remotesend --json probe --to Phone
 remotesend --json send --to Phone -- "./original.jpg" "./video with spaces.mp4"
 ```
 
@@ -31,11 +32,11 @@ The app and CLI have separate identities. A CLI profile has one owner at a time.
 
 ## Give an agent a restricted outbox
 
-The [optional Codex MCP adapter](integrations/mcp/README.md) on macOS and Linux exposes only `remotesend_devices` and `remotesend_send`. Configure one outbox and an explicit allowlist of paired public IDs. The tool accepts relative paths, refuses links and identity files, and never grants receive permission. Keep the sender binary and its profile outside the outbox.
+The [optional Codex MCP adapter](integrations/mcp/README.md) on macOS and Linux exposes `remotesend_devices`, `remotesend_probe` and `remotesend_send`. Configure one outbox and an explicit allowlist of paired public IDs. The tool accepts relative paths, refuses links and identity files, and never grants receive permission. Keep the sender binary and its profile outside the outbox.
 
 ## What leaves your device
 
-Both devices must be online. [Iroh](https://docs.rs/iroh/1.7.0/iroh/) handles authenticated QUIC, direct paths, NAT traversal and encrypted relay fallback. No file is staged in a cloud account. A connection may initially use a relay while a direct path is negotiated. The route in a receipt is the final observation. It does not describe every packet.
+Both devices must be online. [Iroh](https://docs.rs/iroh/1.7.0/iroh/) handles authenticated QUIC, direct paths, NAT traversal and encrypted relay fallback. No file is staged in a cloud account. A connection may initially use a relay while a direct path is negotiated. Use `initial_path`, `payload_path` and `path` to compare connection setup, first file data and completion. A snapshot cannot account for every packet. For a strict direct test, run `remotesend --json probe --to Phone --ipv6-only`. This mode cannot use a relay for rendezvous. Try an automatic probe first to refresh a paired device's IPv6 addresses after it changes networks.
 
 The default paired mode uses public discovery and relays. Public infrastructure can observe device identifiers and connection metadata. [Iroh's public relays](https://docs.iroh.computer/add-a-relay) are rate limited and intended for testing. For production deployments, configure a [private HTTPS relay](docs/remotesend/RELAY.md) at both ends. Keep remote mode disabled for LAN-only app use.
 

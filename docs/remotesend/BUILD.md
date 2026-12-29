@@ -17,7 +17,7 @@ cargo build --locked --release -p remotesend
 python3 support/tests/remotesend_cli.py
 ```
 
-The default CLI check uses two private profiles and local QUIC. For a large-file test, allow over 8 GiB of free space and run `cargo test --locked -p remotesend --release resumes_above_four_gib -- --ignored`. For a public relay check, explicitly run `python3 support/tests/remotesend_cli.py --relay-only`. The latter transfers a small synthetic sample over the Internet.
+The default CLI check uses two private profiles and local QUIC. Run `python3 support/tests/remotesend_cli.py --ipv6-only` on a host with a usable non-loopback IPv6 address. The test reports a skip when none is available. Set `REMOTESEND_TEST_IPV6=1` for the optional strict IPv6 test in the MCP suite. For a large-file test, allow over 8 GiB of free space and run `cargo test --locked -p remotesend --release resumes_above_four_gib -- --ignored`. For a public relay check, explicitly run `python3 support/tests/remotesend_cli.py --relay-only`. The latter transfers a small synthetic sample over the Internet.
 
 ## Build installable previews
 

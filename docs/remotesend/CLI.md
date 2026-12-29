@@ -11,13 +11,28 @@ On the other device, run `remotesend --json --name Desktop pair --as Laptop` and
 | Command | Behavior |
 | --- | --- |
 | `devices` | Probe known peers. Each record includes ID, name, local receive policy, online state and route. |
-| `send --to ID -- one two` | Wait for verified receipts. Requires a paired ID or unique exact peer name. |
+| `probe --to ID [--wait 6] [--ipv6-only]` | Probe one paired receiver without announcing or sending files. The reply includes `initial_path`, `path`, `route` and `elapsed_ms`. |
+| `send --to ID [--ipv6-only] -- one two` | Wait for verified receipts. Requires a paired ID or unique exact peer name. |
 | `trust ID --auto-accept true` | Give this peer permission to deliver arbitrary files to this receiver. Use `false` to revoke unattended access. |
 | `receive` | Run a headless receiver until interrupted. `--once` exits after one successful batch. |
 | `invite --auto-accept --receive` | Pair, grant unattended delivery to the pairing peer and leave the receiver running. Use only for a private, verified invitation. |
 | `forget ID` | Remove the peer from this profile. Revoke on both sides if access is no longer wanted. |
 
 A profile is exclusively locked. Stop a running CLI receiver before changing its policy. Use separate profiles to run a listener and a sending agent concurrently. Pair both profiles if needed. The desktop GUI uses a separate profile and can stay open. The app monitors online state while remote mode is enabled. CLI `devices` returns a point-in-time probe. A failed probe does not erase pairing.
+
+## Check a direct path
+
+Start with automatic routing. This permits a relay to introduce the endpoints while they negotiate direct UDP. The probe checks the paired receiver's response, and newer receivers can refresh their IPv6 addresses in that authenticated exchange.
+
+```sh
+remotesend --json probe --to Phone --wait 6
+remotesend --json probe --to Phone --ipv6-only
+remotesend --json send --to Phone --ipv6-only -- ./photo.png
+```
+
+`--wait` accepts 1–8 seconds, default 6. It gives an established relay connection extra time to switch to a selected direct path. A working direct path can return immediately. The initial handshake has a separate timeout of up to 18 seconds. The total includes the final authenticated ping. A probe neither requests consent nor uploads a test file.
+
+`--ipv6-only` disables IPv4, Internet discovery and relay transport for that sender process. It cannot be combined with a forced or custom relay. It requires a usable saved IPv6 address and a reachable receiver. A failed strict probe can reflect stale hints or a firewall even when automatic routing can establish direct IPv6 with relay coordination. Normal sends retain IPv4 and relay fallback.
 
 ## Structured sends
 
@@ -42,7 +57,9 @@ With `--json`, stdout contains one JSON object per event. `invite` and `receive`
 
 | Field | Meaning |
 | --- | --- |
-| `peer`, `route` | Authenticated public ID and observed path at completion. The path may change in flight. |
+| `peer`, `route` | Authenticated public ID and route at completion. The route is `direct`, `relay` or `unknown`. |
+| `initial_path`, `path` | Selected path at connection setup and final observation. Each is `ipv6`, `ipv4`, `relay` or `unknown`. |
+| `payload_path` | Selected path immediately before the first new file data. Null when no payload is needed, including a fully resumed batch. |
 | `bytes_sent`, `bytes_per_second` | New payload bytes and mean payload rate over the operation including negotiation and hashing. |
 | `files[].name` | Published filename, including collision suffix if any. |
 | `files[].size`, `files[].resumed` | Total file length and previously verified bytes. A complete retry may send zero new bytes. |
@@ -54,7 +71,7 @@ The receiver publishes completed files individually. If a batch stops midway, ea
 
 | Option | Environment variable | Purpose |
 | --- | --- | --- |
-| `--home` | `REMOTESEND_HOME` | Private directory containing the device key, peer grants, lock and port. |
+| `--home` | `REMOTESEND_HOME` | Private directory containing the device key, peer grants, lock and UDP ports. |
 | `--inbox` | `REMOTESEND_INBOX` | A local directory for received files. Keep credentials outside it. |
 | `--name` | `REMOTESEND_NAME` | Local display name shared at pairing. |
 | `--relay` | `REMOTESEND_RELAY` | `auto` for public discovery and relays, `off` for direct only, or an HTTPS relay origin shared by both peers. |
