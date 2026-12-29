@@ -35,7 +35,12 @@ class _Backend {
       case 'status':
         return pendingPoll?.future ?? Future.value(status);
       case 'invite':
+        status['inviting'] = true;
         return {'ticket': 'rs1_secret', 'expires_in': 300};
+      case 'cancel_invite':
+        status['inviting'] = false;
+      case 'cancel':
+        status['transfers'] = <RemoteMap>[];
       case 'pair':
         if (command['ticket'] == 'bad') throw StateError('Secret should stay private');
         return _peer;
@@ -166,7 +171,52 @@ void main() {
     await tester.enterText(find.byType(TextFormField).last, 'off');
     await _tap(tester, find.text('Enable remote transfers'));
     expect(backend.calls.first['relay'], 'off');
-    expect(find.text('Online · Encrypted relay'), findsOneWidget);
+    expect(find.text('Direct connections only'), findsOneWidget);
+    expect(find.textContaining('Relay disconnected'), findsNothing);
+    session.dispose();
+  });
+
+  testWidgets('local relay loss is announced independently from reachable direct devices', (tester) async {
+    backend.status['peers'] = [
+      {..._peer, 'route': 'direct'},
+    ];
+    final session = backend.session();
+    await session.enable('Desk', '');
+    await _show(tester, session);
+    expect(find.textContaining('No relay connection yet'), findsOneWidget);
+    backend.status['relay_connected'] = true;
+    await session.refresh();
+    await tester.pump();
+    expect(find.text('This device is connected to a relay'), findsOneWidget);
+    backend.status['relay_connected'] = false;
+    await session.refresh();
+    await tester.pump();
+    expect(find.textContaining('Relay disconnected'), findsOneWidget);
+    expect(find.text('Online · Direct'), findsOneWidget);
+    expect(tester.widget<IconButton>(find.widgetWithIcon(IconButton, Icons.send_rounded)).onPressed, isNotNull);
+    backend.status['relay_connected'] = true;
+    await session.refresh();
+    await tester.pump();
+    expect(find.textContaining('Relay disconnected'), findsNothing);
+    session.dispose();
+  });
+
+  testWidgets('an invitation survives closing its dialog and can be revoked explicitly', (tester) async {
+    final session = backend.session();
+    await session.enable('Desk', '');
+    await _show(tester, session);
+    await _tap(tester, find.text('Invite'));
+    await _tap(tester, find.text('Create invitation'));
+    await _tap(tester, find.text('Close'));
+    expect(session.status!.inviting, isTrue);
+    await _tap(tester, find.text('Revoke invitation'));
+    expect(backend.last('cancel_invite'), {'op': 'cancel_invite'});
+    expect(find.text('Revoke invitation'), findsNothing);
+    await _tap(tester, find.text('Invite'));
+    await _tap(tester, find.text('Create invitation'));
+    await _tap(tester, find.text('Revoke invitation').last);
+    expect(find.text('Copy invitation'), findsNothing);
+    expect(session.status!.inviting, isFalse);
     session.dispose();
   });
 
@@ -215,7 +265,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     backend.status['pending'] = [
-      {'id': 9, 'peer': 'abc123'},
+      {'id': 'request-nine', 'peer': 'abc123'},
     ];
     backend.status['transfers'] = [
       {
@@ -237,8 +287,42 @@ void main() {
     expect(find.textContaining('3.2 KB/s'), findsOneWidget);
     expect(tester.widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).value, 0.25);
     await _tap(tester, find.text('仅本次接收'));
-    expect(backend.last('decide'), {'op': 'decide', 'id': 9, 'accept': true});
+    expect(backend.last('decide'), {'op': 'decide', 'id': 'request-nine', 'accept': true});
     expect(find.text('仅本次接收'), findsNothing);
+    await _tap(tester, find.byTooltip('停止与 Tablet 的传输'));
+    await _tap(tester, find.text('停止传输'));
+    expect(backend.last('cancel'), {'op': 'cancel', 'peer': 'abc123'});
+    expect(find.text('片段.mp4'), findsNothing);
+    expect(tester.takeException(), isNull);
+    session.dispose();
+  });
+
+  testWidgets('small screens fit long names and large fonts with labeled tap targets', (tester) async {
+    tester.view.physicalSize = const Size(320, 650);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 1.7;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    backend.status['name'] = 'Phone' * 9;
+    backend.status['peers'] = [
+      {..._peer, 'name': 'Tablet' * 8},
+    ];
+    final session = backend.session();
+    await session.enable('Desk', '');
+    await _show(tester, session);
+    await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
+    await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+    await _tap(tester, find.text('Invite'));
+    await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
+    await _tap(tester, find.text('Create invitation'));
+    await tester.ensureVisible(find.text('Copy invitation'));
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    await _tap(tester, find.text('Close'));
+    await _tap(tester, find.text('Paste invitation'));
+    await tester.ensureVisible(find.byType(Switch));
+    await tester.pump();
     expect(tester.takeException(), isNull);
     session.dispose();
   });

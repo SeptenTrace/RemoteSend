@@ -11,12 +11,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 typedef RemoteMap = Map<String, dynamic>;
 typedef RemotePaths = ({String home, String inbox});
 typedef RemotePeer = ({String id, String name, bool autoAccept, bool online, String route});
-typedef ReceiveRequest = ({Object id, String peer});
+typedef ReceiveRequest = ({String id, String peer});
 
 class RemoteStatus {
   final String id;
   final String name;
   final String inbox;
+  final bool relayConnected;
+  final bool inviting;
   final List<RemotePeer> peers;
   final List<ReceiveRequest> pending;
   final List<RemoteMap> transfers;
@@ -25,6 +27,8 @@ class RemoteStatus {
     : id = status['id'] as String,
       name = status['name'] as String,
       inbox = status['inbox'] as String,
+      relayConnected = status['relay_connected'] == true,
+      inviting = status['inviting'] == true,
       peers = [
         for (final p in status['peers'] as List)
           (
@@ -35,7 +39,7 @@ class RemoteStatus {
             route: p['route'] as String? ?? 'unknown',
           ),
       ],
-      pending = [for (final r in status['pending'] as List? ?? const []) (id: r['id'] as Object, peer: r['peer'] as String)],
+      pending = [for (final r in status['pending'] as List? ?? const []) (id: r['id'] as String, peer: r['peer'] as String)],
       transfers = (status['transfers'] as List? ?? const []).cast<RemoteMap>();
 
   String peerName(String id) => peers.where((p) => p.id == id).firstOrNull?.name ?? shortId(id);
@@ -66,6 +70,10 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
   String name = '';
   String relay = '';
   bool changing = false;
+  bool _hadRelay = false;
+  bool restoreOnLaunch = false;
+  bool get relayLost => _hadRelay && status?.relayConnected == false;
+  Future<String> inboxPath() async => (await _getPaths()).inbox;
   String? error;
   Timer? _timer;
   bool _disposed = false;
@@ -94,7 +102,8 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
       final prefs = await SharedPreferences.getInstance();
       name = prefs.getString(_nameKey) ?? alias;
       relay = prefs.getString(_relayKey) ?? '';
-      if (prefs.getBool(_enabledKey) == true && !_disposed) {
+      restoreOnLaunch = prefs.getBool(_enabledKey) == true;
+      if (restoreOnLaunch && !_disposed) {
         await _start();
       }
     } catch (e) {
@@ -116,7 +125,9 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
       await prefs.setString(_nameKey, name);
       await prefs.setString(_relayKey, relay);
       await _start();
-      if (!await prefs.setBool(_enabledKey, true)) throw StateError('Unable to remember startup preference');
+      if (_disposed) return;
+      restoreOnLaunch = await prefs.setBool(_enabledKey, true);
+      if (!restoreOnLaunch) throw StateError('Unable to remember startup preference');
     } catch (e) {
       error = e.toString();
     } finally {
@@ -130,6 +141,7 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
     if (_disposed) return;
     final result = await _command({'op': 'start', 'name': name, 'home': paths.home, 'inbox': paths.inbox, if (relay.isNotEmpty) 'relay': relay});
     status = RemoteStatus(result);
+    _hadRelay = status!.relayConnected;
     error = null;
     _schedule();
   }
@@ -141,11 +153,12 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
     changing = true;
     _publish();
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final saved = await prefs.setBool(_enabledKey, false);
+      // Even if preference writes fail, stop listening as soon as the user asks.
       await _command({'op': 'stop'});
       status = null;
-      error = saved ? null : 'Unable to remember startup preference';
+      final prefs = await SharedPreferences.getInstance();
+      restoreOnLaunch = !await prefs.setBool(_enabledKey, false);
+      error = restoreOnLaunch ? 'Unable to remember startup preference' : null;
     } catch (e) {
       error = e.toString();
       _schedule();
@@ -171,6 +184,7 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
       final result = await _command({'op': 'status'});
       if (!current()) return;
       status = result['running'] == false ? null : RemoteStatus(result);
+      if (status?.relayConnected == true) _hadRelay = true;
       error = null;
     } catch (e) {
       if (current()) error = e.toString();

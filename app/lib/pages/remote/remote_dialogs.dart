@@ -25,6 +25,40 @@ Future<bool> confirmRemote(BuildContext context, {required String title, require
       false;
 }
 
+class RevokeInvitation extends StatefulWidget {
+  final RemoteSession session;
+  final bool closeDialog;
+  const RevokeInvitation({required this.session, this.closeDialog = false});
+
+  @override
+  State<RevokeInvitation> createState() => _RevokeInvitationState();
+}
+
+class _RevokeInvitationState extends State<RevokeInvitation> {
+  bool _revoking = false;
+  bool _failed = false;
+
+  Future<void> _revoke() async {
+    setState(() => _revoking = true);
+    try {
+      await widget.session.run({'op': 'cancel_invite'});
+      if (mounted && widget.closeDialog && ModalRoute.of(context)?.isCurrent == true) Navigator.pop(context);
+    } catch (_) {
+      if (mounted) setState(() => _failed = true);
+    } finally {
+      if (mounted) setState(() => _revoking = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextButton(
+      onPressed: _revoking ? null : _revoke,
+      child: Text(_failed ? context.trRemote('Retry revocation', '重试撤销') : context.trRemote('Revoke invitation', '撤销邀请')),
+    );
+  }
+}
+
 class PairDialog extends StatefulWidget {
   final RemoteSession session;
   final bool create;
@@ -50,7 +84,7 @@ class _PairDialogState extends State<PairDialog> {
   @override
   void initState() {
     super.initState();
-    _known = widget.session.status!.peers.map((peer) => peer.id).toSet();
+    _known = widget.session.status?.peers.map((peer) => peer.id).toSet() ?? {};
   }
 
   @override
@@ -119,6 +153,8 @@ class _PairDialogState extends State<PairDialog> {
             mainAxisSize: MainAxisSize.min,
             children: [
               if (generated == null) ...[
+                if (create && widget.session.status?.inviting == true)
+                  Text(tr('Creating a new invitation revokes the previous one.', '创建新邀请会撤销上一个邀请。')),
                 Text(
                   create
                       ? tr(
@@ -184,7 +220,12 @@ class _PairDialogState extends State<PairDialog> {
                     ),
                   ),
                 const SizedBox(height: 12),
-                Text(tr('Paste the invitation on your other device. Expires in $_remaining s.', '请在另一台设备上粘贴邀请。$_remaining 秒后过期。')),
+                Text(
+                  tr(
+                    'Paste on your other device. Closing this window keeps the invitation valid for $_remaining s.',
+                    '请在另一台设备上粘贴。关闭窗口后邀请仍有效，$_remaining 秒后过期。',
+                  ),
+                ),
                 const SizedBox(height: 10),
                 FilledButton.icon(
                   onPressed: () async {
@@ -199,6 +240,7 @@ class _PairDialogState extends State<PairDialog> {
           ),
         ),
         actions: [
+          if (generated != null && _remaining > 0) RevokeInvitation(session: widget.session, closeDialog: true),
           TextButton(
             onPressed: _loading ? null : () => Navigator.pop(context),
             child: Text(generated == null ? MaterialLocalizations.of(context).cancelButtonLabel : MaterialLocalizations.of(context).closeButtonLabel),

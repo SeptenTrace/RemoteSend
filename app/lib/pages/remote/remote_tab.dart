@@ -27,7 +27,7 @@ class RemoteTab extends StatelessWidget {
         final state = session.status;
         final tr = context.trRemote;
         return ResponsiveListView(
-          key: const PageStorageKey('remote'),
+          key: PageStorageKey(state == null ? 'remote-setup' : 'remote'),
           padding: const EdgeInsets.all(16),
           children: [
             Row(
@@ -64,9 +64,22 @@ class RemoteTab extends StatelessWidget {
                 padding: const EdgeInsets.only(bottom: 12),
                 child: Text(session.error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
               ),
-            if (state == null && !session.changing)
-              _Setup(session: session)
-            else if (state != null) ...[
+            if (state == null && !session.changing) ...[
+              if (session.restoreOnLaunch) TextButton(onPressed: session.disable, child: Text(tr('Disable automatic startup', '关闭自动启动'))),
+              _Setup(session: session),
+              TextButton.icon(
+                icon: const Icon(Icons.folder_open),
+                label: Text(tr('Open inbox offline', '离线查看收件箱')),
+                onPressed: () async {
+                  try {
+                    final inbox = await session.inboxPath();
+                    if (context.mounted) await showInbox(context, inbox);
+                  } catch (_) {
+                    if (context.mounted) context.showSnackBar(context.trRemote('Inbox unavailable.', '收件箱不可用。'));
+                  }
+                },
+              ),
+            ] else if (state != null) ...[
               for (final request in state.pending) _ReceivePrompt(request: request, session: session, state: state),
               Card.filled(
                 margin: EdgeInsets.zero,
@@ -97,6 +110,8 @@ class RemoteTab extends StatelessWidget {
                           ),
                         ],
                       ),
+                      const SizedBox(height: 8),
+                      _RelayStatus(session: session, state: state),
                       const SizedBox(height: 12),
                       Wrap(
                         spacing: 10,
@@ -113,6 +128,7 @@ class RemoteTab extends StatelessWidget {
                               icon: Icon(create ? Icons.qr_code : Icons.link),
                               label: Text(create ? tr('Invite', '邀请设备') : tr('Paste invitation', '粘贴邀请')),
                             ),
+                          if (state.inviting) RevokeInvitation(session: session),
                         ],
                       ),
                     ],
@@ -139,11 +155,40 @@ class RemoteTab extends StatelessWidget {
                 ],
               ),
               if (state.transfers.isEmpty) Text(tr('No transfers this session.', '本次启动后暂无传输。')),
-              for (final transfer in state.transfers) _TransferTile(state: state, transfer: transfer),
+              for (final transfer in state.transfers) _TransferTile(state: state, session: session, transfer: transfer),
             ],
           ],
         );
       },
+    );
+  }
+}
+
+class _RelayStatus extends StatelessWidget {
+  final RemoteSession session;
+  final RemoteStatus state;
+  const _RelayStatus({required this.session, required this.state});
+
+  @override
+  Widget build(BuildContext context) {
+    final tr = context.trRemote;
+    final directOnly = session.relay == 'off';
+    final lost = !directOnly && session.relayLost;
+    final (icon, text) = switch ((directOnly, state.relayConnected, lost)) {
+      (true, _, _) => (Icons.lan_outlined, tr('Direct connections only', '本机仅使用直连')),
+      (_, true, _) => (Icons.cloud_done_outlined, tr('This device is connected to a relay', '本机已连接中继')),
+      (_, _, true) => (Icons.cloud_off_outlined, tr('Relay disconnected. Direct connections are still possible.', '本机中继已断开，仍可尝试直连。')),
+      _ => (Icons.cloud_outlined, tr('No relay connection yet. Direct connections are still possible.', '本机暂未连接中继，仍可尝试直连。')),
+    };
+    return Semantics(
+      liveRegion: lost,
+      child: Row(
+        children: [
+          Icon(icon, size: 18, color: lost ? Theme.of(context).colorScheme.error : Theme.of(context).colorScheme.primary),
+          const SizedBox(width: 8),
+          Expanded(child: Text(text, style: Theme.of(context).textTheme.bodyMedium)),
+        ],
+      ),
     );
   }
 }
@@ -414,7 +459,27 @@ class _ReceivePrompt extends StatelessWidget {
 class _TransferTile extends StatelessWidget {
   final RemoteStatus state;
   final RemoteMap transfer;
-  const _TransferTile({required this.state, required this.transfer});
+  final RemoteSession session;
+  const _TransferTile({required this.state, required this.transfer, required this.session});
+
+  Future<void> _cancel(BuildContext context) async {
+    final id = transfer['peer'] as String;
+    final peer = state.peerName(id);
+    final tr = context.trRemote;
+    if (!await confirmRemote(
+      context,
+      title: tr('Stop transfers with $peer?', '停止与 $peer 的传输？'),
+      details: tr('Sending and receiving will both stop. Send the same files again to resume.', '将停止与此设备的收发。重新发送相同文件即可续传。'),
+      action: tr('Stop transfers', '停止传输'),
+    )) {
+      return;
+    }
+    try {
+      await session.run({'op': 'cancel', 'peer': id});
+    } catch (_) {
+      if (context.mounted) context.showSnackBar(context.trRemote('Unable to stop this transfer.', '未能停止此传输。'));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -441,11 +506,26 @@ class _TransferTile extends StatelessWidget {
         children: [
           Row(
             children: [
-              Icon(incoming ? Icons.south_west : Icons.north_east, size: 18),
+              Icon(
+                incoming ? Icons.south_west : Icons.north_east,
+                size: 18,
+                semanticLabel: incoming ? tr('Receiving', '接收') : tr('Sending', '发送'),
+              ),
               const SizedBox(width: 8),
               Expanded(
-                child: Text(name, style: Theme.of(context).textTheme.titleSmall, maxLines: 2, overflow: TextOverflow.ellipsis),
+                child: Text(
+                  name.isEmpty ? tr('Waiting for device', '等待设备响应') : name,
+                  style: Theme.of(context).textTheme.titleSmall,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
+              if (active)
+                IconButton(
+                  tooltip: tr('Stop transfers with $peer', '停止与 $peer 的传输'),
+                  onPressed: () => _cancel(context),
+                  icon: const Icon(Icons.stop_circle_outlined),
+                ),
               if (incoming && complete && Theme.of(context).platform == TargetPlatform.android) ShareReceivedFile(inbox: state.inbox, name: name),
               if (incoming && complete)
                 IconButton(
@@ -456,7 +536,7 @@ class _TransferTile extends StatelessWidget {
             ],
           ),
           Text('$peer · ${_route(context, t['route'] as String?)}', style: Theme.of(context).textTheme.bodySmall),
-          Text(details.join(' · ')),
+          if (!active || name.isNotEmpty) Text(details.join(' · ')),
           if (active) LinearProgressIndicator(value: total > 0 ? (done / total).clamp(0.0, 1.0) : null, semanticsLabel: name),
           if (t['error'] != null) Text(t['error'] as String, style: TextStyle(color: Theme.of(context).colorScheme.error)),
         ],
