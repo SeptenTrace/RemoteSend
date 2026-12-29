@@ -18,12 +18,25 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 DEVICE = re.compile(r"[0-9a-f]{64}")
+PATHS = {"direct": ("ipv6", "ipv4", "unknown"), "relay": ("relay", "unknown"), "unknown": ("unknown",)}
 PRIVATE = {"identity.key", "devices.json", "running.lock", "id_rsa", "id_dsa", "id_ed25519", "id_ecdsa"}
 
 
 def require(condition, message):
     if not condition:
         raise ToolError(message)
+
+
+def route_fields(report: dict) -> dict[str, str]:
+    """Expose only transport labels. Older CLIs omit the path entirely."""
+    route = report.get("route")
+    if not isinstance(route, str) or route not in PATHS:
+        route = "unknown"
+    path = report.get("path")
+    result = {"route": route}
+    if path in PATHS[route]:
+        result["path"] = path
+    return result
 
 
 def stage(root_fd: int, relative: str, destination: Path) -> Path:
@@ -127,7 +140,7 @@ def make_server(cli: Path, home: Path, outbox: Path, allowed: set[str], relay: s
     async def devices() -> list[dict]:
         result = await invoke("devices")
         return [
-            {key: peer[key] for key in ("id", "name", "online", "route")}
+            {**{key: peer[key] for key in ("id", "name", "online")}, **route_fields(peer)}
             for peer in result["peers"]
             if peer["id"] in allowed
         ]
@@ -160,7 +173,8 @@ def make_server(cli: Path, home: Path, outbox: Path, allowed: set[str], relay: s
                 result.get("peer") == device_id and len(result["files"]) == len(files), "Invalid receipt."
             )
             return {
-                **{key: result[key] for key in ("peer", "route", "bytes_sent", "bytes_per_second")},
+                **{key: result[key] for key in ("peer", "bytes_sent", "bytes_per_second")},
+                **route_fields(result),
                 "files": [
                     {k: row[k] for k in ("name", "size", "resumed", "blake3")} for row in result["files"]
                 ],

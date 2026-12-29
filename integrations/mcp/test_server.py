@@ -35,16 +35,19 @@ with (p/"calls").open("a") as log:
 if (p/"fail").exists():
     print(json.dumps(dict(ok=False, error="PRIVATE")))
     sys.exit(1)
+probe = delivery = {"route": "direct"}
+if (p/"reports").exists():
+    probe, delivery = json.loads((p/"reports").read_text())
 if args == ["devices"]:
-    peers = [dict(id=i*64, name="Phone", online=True, route="direct", auto_accept=True) for i in "12"]
+    peers = [dict(id=i*64, name="Phone", online=True, auto_accept=True, **probe) for i in "12"]
     print(json.dumps(dict(ok=True, peers=peers, inbox="PRIVATE", pending=["PRIVATE"])))
 else:
     assert args[:4] == ["send", "--to", "1"*64, "--"]
     paths = [Path(s) for s in args[4:]]
     assert all(f.is_relative_to(p/"profile") and f.read_bytes() == b"sample" for f in paths)
     files = [dict(name=f.name, size=6, resumed=0, blake3="a"*64) for f in paths]
-    print(json.dumps(dict(ok=True, peer=args[2], route="direct", files=files, bytes_sent=6*len(files),
-                          bytes_per_second=123, extra="PRIVATE")))
+    print(json.dumps(dict(ok=True, peer=args[2], files=files, bytes_sent=6*len(files),
+                          bytes_per_second=123, extra="PRIVATE", **delivery)))
 """
 
 
@@ -117,6 +120,7 @@ class Adapter(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(result.is_error, result)
             self.assertEqual(result.structured_content["bytes_sent"], 12)
+            self.assertNotIn("path", result.structured_content)
             self.assertNotIn("PRIVATE", str(result))
             self.assertEqual(self.source.stat().st_nlink, 1)
             self.assertFalse(list(self.home.glob(".mcp-*")))
@@ -126,6 +130,50 @@ class Adapter(unittest.IsolatedAsyncioTestCase):
             error = await session.call_tool("remotesend_devices")
             self.assertTrue(error.is_error)
             self.assertNotIn("PRIVATE", str(error))
+
+    async def test_stdio_reports_only_safe_path_labels_for_each_operation(self):
+        ipv6 = {"route": "direct", "path": "ipv6"}
+        ipv4 = {"route": "direct", "path": "ipv4"}
+        relay = {"route": "relay", "path": "relay"}
+        unknown = {"route": "unknown", "path": "unknown"}
+        private = {"ip": "2001:db8::42", "url": "https://user:PRIVATE@192.0.2.1/"}
+        cases = [
+            # The path can change between discovery and delivery.
+            (ipv6, ipv4, ipv6, ipv4),
+            (ipv4, ipv6, ipv4, ipv6),
+            (relay, unknown, relay, unknown),
+            (unknown, relay, unknown, relay),
+            (
+                {"route": "direct", "path": private["ip"]},
+                {"route": "relay", "path": private},
+                {"route": "direct"},
+                {"route": "relay"},
+            ),
+            (
+                {"route": private, "path": private["url"]},
+                {"route": "direct", "path": "relay"},
+                {"route": "unknown"},
+                {"route": "direct"},
+            ),
+        ]
+        async with self.session(self.cli, self.home, PHONE) as session:
+            for probe, delivery, expected_probe, expected_delivery in cases:
+                with self.subTest(probe=probe, delivery=delivery):
+                    (self.root / "reports").write_text(
+                        json.dumps([{**private, **probe}, {**private, **delivery}])
+                    )
+                    listed = await session.call_tool("remotesend_devices")
+                    sent = await session.call_tool(
+                        "remotesend_send", {"device_id": PHONE, "files": ["--help"]}
+                    )
+                    for response in (listed, sent):
+                        self.assertFalse(response.is_error, response)
+                        for sensitive in ("PRIVATE", "2001:db8", "192.0.2.1"):
+                            self.assertNotIn(sensitive, str(response))
+                    (peer,) = listed.structured_content["devices"]
+                    self.assertEqual(peer, {"id": PHONE, "name": "Phone", "online": True, **expected_probe})
+                    fields = {k: v for k, v in sent.structured_content.items() if k in ("route", "path")}
+                    self.assertEqual(fields, expected_delivery)
 
     async def test_only_explicit_paired_ids(self):
         app = self.start()

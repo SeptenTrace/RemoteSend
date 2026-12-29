@@ -7,6 +7,8 @@ This optional macOS/Linux stdio server uses the [official Python MCP SDK](https:
 | `remotesend_devices` | No arguments. Returns approved, paired devices with full IDs, labels, online status and routes. |
 | `remotesend_send` | Takes `device_id` and `files`, a list of 1–128 distinct relative paths in one outbox. Returns the route, speed, transferred bytes and verified file receipts including BLAKE3 and resumed bytes. |
 
+Both tools report `route` as `direct`, `relay` or `unknown`. A supporting CLI also supplies an optional `path` label of `ipv6`, `ipv4`, `relay` or `unknown`. Older CLIs omit `path`, so a direct connection alone leaves the IP family unspecified. The device probe and the transfer can take different paths. Use the send receipt for the actual delivery. The adapter filters out network addresses, relay URLs and credentials from transport metadata.
+
 Pairing, trust changes, file browsing, shell commands and receiving are unavailable through this adapter. Use the **CLI built from the same release**. Its `devices` and `send` modes disable incoming sessions. Older preview binaries could accept uploads during those operations.
 
 ## Set up
