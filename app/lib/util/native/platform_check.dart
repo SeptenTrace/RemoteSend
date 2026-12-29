@@ -60,7 +60,5 @@ bool checkPlatformIsNotWaylandDesktop() {
   return !checkPlatform([TargetPlatform.linux]) || !_isWayland;
 }
 
-/// This platform supports payment (in-app purchase)
-bool checkPlatformSupportPayment() {
-  return checkPlatform([TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.macOS]);
-}
+/// RemoteSend does not offer purchases or subscribe to LocalSend's store products.
+bool checkPlatformSupportPayment() => false;

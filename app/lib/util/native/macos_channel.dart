@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
+import 'package:localsend_app/config/brand.dart';
 import 'package:localsend_app/gen/strings.g.dart';
 import 'package:localsend_app/util/native/taskbar_helper.dart';
 import 'package:localsend_app/util/native/tray_helper.dart';
@@ -20,7 +21,7 @@ Future<void> configureWindowFrameAutosave({required bool enabled}) async {
 Future<void> setupStatusBar() async {
   await _methodChannel.invokeMethod('setupStatusBar', {
     'open': t.tray.open,
-    'quit': t.tray.close,
+    'quit': brandedLabel(t.tray.close),
   });
 }
 

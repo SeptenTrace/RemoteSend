@@ -1,6 +1,6 @@
 name: localsend_app
-description: An open source cross-platform alternative to AirDrop
-homepage: https://localsend.org/
+description: Share files on local networks and with paired devices over the internet
+homepage: https://github.com/SeptenTrace/RemoteSend
 publish_to: "none"
 resolution: workspace
 

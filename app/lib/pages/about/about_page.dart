@@ -1,6 +1,7 @@
 import 'package:collection/collection.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:localsend_app/config/brand.dart';
 import 'package:localsend_app/gen/strings.g.dart';
 import 'package:localsend_app/pages/debug/debug_page.dart';
 import 'package:localsend_app/util/i18n.dart';
@@ -25,7 +26,7 @@ class AboutPage extends StatelessWidget {
     final primaryColor = Theme.of(context).colorScheme.primary;
     return Scaffold(
       appBar: AppBar(
-        title: Text(t.aboutPage.title),
+        title: Text(brandedLabel(t.aboutPage.title)),
       ),
       body: ResponsiveListView(
         padding: const EdgeInsets.symmetric(horizontal: 15),
@@ -33,20 +34,22 @@ class AboutPage extends StatelessWidget {
           const SizedBox(height: 20),
           const LocalSendLogo(withText: true),
           Text(
-            '© ${DateTime.now().year} Tien Nam Do',
+            '© ${DateTime.now().year} Tien Nam Do & RemoteSend contributors',
             textAlign: TextAlign.center,
           ),
           const SizedBox(height: 10),
           Center(
             child: TextButton(
               onPressed: () async {
-                await launchUrl(Uri.parse('https://localsend.org'));
+                await launchUrl(Uri.parse(projectUrl), mode: LaunchMode.externalApplication);
               },
-              child: const Text('localsend.org'),
+              child: const Text('SeptenTrace/RemoteSend'),
             ),
           ),
           const SizedBox(height: 10),
-          Text(t.aboutPage.description.join('\n\n')),
+          Text(projectSummary),
+          const SizedBox(height: 20),
+          Text('LocalSend', style: Theme.of(context).textTheme.titleLarge),
           const SizedBox(height: 20),
           Text(t.aboutPage.author, style: const TextStyle(fontWeight: FontWeight.bold)),
           Text.rich(
@@ -137,21 +140,21 @@ class AboutPage extends StatelessWidget {
             children: [
               TextButton(
                 onPressed: () async {
-                  await launchUrl(Uri.parse('https://localsend.org'));
+                  await launchUrl(Uri.parse(projectUrl), mode: LaunchMode.externalApplication);
                 },
-                child: const Text('Homepage'),
+                child: const Text('RemoteSend on GitHub'),
               ),
               TextButton(
                 onPressed: () async {
                   await launchUrl(Uri.parse('https://github.com/localsend/localsend'), mode: LaunchMode.externalApplication);
                 },
-                child: const Text('Source Code (Github)'),
+                child: const Text('LocalSend on GitHub'),
               ),
               TextButton(
                 onPressed: () async {
                   await launchUrl(Uri.parse('https://codeberg.org/localsend/localsend'), mode: LaunchMode.externalApplication);
                 },
-                child: const Text('Source Code (Codeberg)'),
+                child: const Text('LocalSend on Codeberg'),
               ),
               TextButton(
                 onPressed: () async {

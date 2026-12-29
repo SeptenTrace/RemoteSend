@@ -1,11 +1,11 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:localsend_app/config/brand.dart';
 import 'package:localsend_app/config/theme.dart';
 import 'package:localsend_app/gen/strings.g.dart';
 import 'package:localsend_app/model/persistence/color_mode.dart';
 import 'package:localsend_app/pages/about/about_page.dart';
 import 'package:localsend_app/pages/changelog_page.dart';
-import 'package:localsend_app/pages/donation/donation_page.dart';
 import 'package:localsend_app/pages/settings/network_interfaces_page.dart';
 import 'package:localsend_app/pages/tabs/settings_tab_controller.dart';
 import 'package:localsend_app/provider/network/server/server_provider.dart';
@@ -34,7 +34,6 @@ import 'package:localsend_isolates/constants.dart';
 import 'package:localsend_isolates/model/device.dart';
 import 'package:refena_flutter/refena_flutter.dart';
 import 'package:routerino/routerino.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 class SettingsTab extends StatelessWidget {
   const SettingsTab();
@@ -144,7 +143,7 @@ class SettingsTab extends StatelessWidget {
                   ],
                   if (vm.advanced && checkPlatform([TargetPlatform.windows])) ...[
                     _BooleanEntry(
-                      label: t.settingsTab.general.showInContextMenu,
+                      label: brandedLabel(t.settingsTab.general.showInContextMenu),
                       value: vm.showInContextMenu,
                       onChanged: (_) => vm.onToggleShowInContextMenu(context),
                     ),
@@ -542,40 +541,29 @@ class SettingsTab extends StatelessWidget {
               padding: const EdgeInsets.only(bottom: 0),
               children: [
                 _ButtonEntry(
-                  label: t.aboutPage.title,
+                  label: brandedLabel(t.aboutPage.title),
                   buttonLabel: t.general.open,
                   onTap: () async {
                     await context.push(() => const AboutPage());
                   },
                 ),
                 _ButtonEntry(
-                  label: t.settingsTab.other.support,
-                  buttonLabel: t.settingsTab.other.donate,
-                  onTap: () async {
-                    await context.push(() => const DonationPage());
-                  },
-                ),
-                _ButtonEntry(
                   label: t.settingsTab.other.privacyPolicy,
                   buttonLabel: t.general.open,
                   onTap: () async {
-                    await launchUrl(
-                      Uri.parse('https://localsend.org/privacy'),
-                      mode: LaunchMode.externalApplication,
+                    await showDialog<void>(
+                      context: context,
+                      builder: (context) => AlertDialog(
+                        scrollable: true,
+                        title: Text(t.settingsTab.other.privacyPolicy),
+                        content: Text(privacySummary),
+                        actions: [
+                          TextButton(onPressed: () => Navigator.pop(context), child: Text(t.general.close)),
+                        ],
+                      ),
                     );
                   },
                 ),
-                if (checkPlatform([TargetPlatform.iOS, TargetPlatform.macOS]))
-                  _ButtonEntry(
-                    label: t.settingsTab.other.termsOfUse,
-                    buttonLabel: t.general.open,
-                    onTap: () async {
-                      await launchUrl(
-                        Uri.parse('https://www.apple.com/legal/internet-services/itunes/dev/stdeula/'),
-                        mode: LaunchMode.externalApplication,
-                      );
-                    },
-                  ),
               ],
             ),
             Row(
@@ -606,7 +594,7 @@ class SettingsTab extends StatelessWidget {
                   orElse: () => Container(),
                 ),
             Text(
-              '© ${DateTime.now().year} Tien Nam Do',
+              '© ${DateTime.now().year} Tien Nam Do & RemoteSend contributors',
               textAlign: TextAlign.center,
             ),
             Center(
@@ -618,7 +606,7 @@ class SettingsTab extends StatelessWidget {
                   await context.push(() => const ChangelogPage());
                 },
                 icon: const Icon(Icons.history),
-                label: Text(t.changelogPage.title),
+                label: Text('LocalSend · ${t.changelogPage.title}'),
               ),
             ),
             const SizedBox(height: 80),
@@ -825,7 +813,7 @@ extension on ColorMode {
   String get humanName {
     return switch (this) {
       ColorMode.system => t.settingsTab.general.colorOptions.system,
-      ColorMode.localsend => t.appName,
+      ColorMode.localsend => appBrand,
       ColorMode.oled => t.settingsTab.general.colorOptions.oled,
       ColorMode.yaru => 'Yaru',
       ColorMode.custom => t.settingsTab.general.colorOptions.custom,

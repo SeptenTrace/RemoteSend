@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:localsend_app/config/brand.dart';
 import 'package:localsend_app/gen/strings.g.dart';
 import 'package:localsend_app/pages/receive_page.dart';
 import 'package:localsend_app/provider/network/server/server_provider.dart';
@@ -63,7 +64,7 @@ class ReceiveOptionsPage extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 5),
-                Text(checkPlatformWithFileSystem() ? receiveSession.destinationDirectory : t.receiveOptionsPage.appDirectory),
+                Text(checkPlatformWithFileSystem() ? receiveSession.destinationDirectory : brandedLabel(t.receiveOptionsPage.appDirectory)),
                 if (checkPlatformWithGallery())
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,

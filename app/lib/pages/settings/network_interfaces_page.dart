@@ -2,6 +2,7 @@ import 'package:collection/collection.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:local_hero/local_hero.dart';
+import 'package:localsend_app/config/brand.dart';
 import 'package:localsend_app/gen/strings.g.dart';
 import 'package:localsend_app/provider/settings_provider.dart';
 import 'package:localsend_app/widget/dialogs/text_field_tv.dart';
@@ -53,7 +54,7 @@ class _NetworkInterfacesPageState extends State<NetworkInterfacesPage> {
           padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 20),
           children: [
             Text(
-              t.networkInterfacesPage.info,
+              brandedLabel(t.networkInterfacesPage.info),
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 20),

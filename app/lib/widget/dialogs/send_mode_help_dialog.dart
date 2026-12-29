@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:localsend_app/config/brand.dart';
 import 'package:localsend_app/gen/strings.g.dart';
 import 'package:routerino/routerino.dart';
 
@@ -25,7 +26,7 @@ class SendModeHelpDialog extends StatelessWidget {
           const SizedBox(height: 10),
           _SendModeItem(
             mode: t.sendTab.sendModes.link,
-            explanation: t.dialogs.sendModeHelp.link,
+            explanation: brandedLabel(t.dialogs.sendModeHelp.link),
           ),
         ],
       ),

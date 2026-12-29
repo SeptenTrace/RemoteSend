@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:localsend_app/config/brand.dart';
 import 'package:localsend_app/config/theme.dart';
 import 'package:localsend_app/gen/strings.g.dart';
 import 'package:localsend_app/model/cross_file.dart';
@@ -346,7 +347,7 @@ class _WebSharePageState extends State<WebSharePage> with Refena {
                 ),
                 if (_encrypted)
                   Text(
-                    t.webSharePage.encryptionHint,
+                    brandedLabel(t.webSharePage.encryptionHint),
                     style: Theme.of(context).textTheme.bodyMedium!.copyWith(color: Theme.of(context).colorScheme.warning),
                   ),
                 Row(
