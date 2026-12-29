@@ -60,7 +60,17 @@ struct Access {
     pending: HashMap<String, Request>,
     seen: HashMap<EndpointId, (Instant, &'static str)>,
 }
+/// A device's stored trust is necessary but never sufficient to enable uploads.
+/// Short-lived CLI commands explicitly select a narrower lifetime policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Incoming {
+    Disabled,
+    PairingOnly,
+    Receive,
+}
+
 pub struct Node {
+    incoming: Incoming,
     pub config: Config,
     ep: Endpoint,
     relays: RelayMode,
@@ -71,19 +81,29 @@ pub struct Node {
 }
 
 impl Node {
-    pub async fn start(mut config: Config, monitor: bool) -> Result<Arc<Self>> {
+    pub async fn start(config: Config, monitor: bool) -> Result<Arc<Self>> {
+        Self::start_with_policy(config, monitor, Incoming::Receive).await
+    }
+
+    pub async fn start_with_policy(
+        mut config: Config,
+        monitor: bool,
+        incoming: Incoming,
+    ) -> Result<Arc<Self>> {
         config.name = label(&config.name)?;
         ensure!(config.inbox.is_absolute(), "inbox must be an absolute path");
         let (mut db, key) = Store::open(&config.home)?;
-        std::fs::create_dir_all(&config.inbox)?;
-        ensure!(config.inbox.symlink_metadata()?.is_dir(), "invalid inbox");
-        ensure!(
-            !config
-                .home
-                .canonicalize()?
-                .starts_with(config.inbox.canonicalize()?),
-            "keep the profile outside the inbox"
-        );
+        if incoming == Incoming::Receive {
+            std::fs::create_dir_all(&config.inbox)?;
+            ensure!(config.inbox.symlink_metadata()?.is_dir(), "invalid inbox");
+            ensure!(
+                !config
+                    .home
+                    .canonicalize()?
+                    .starts_with(config.inbox.canonicalize()?),
+                "keep the profile outside the inbox"
+            );
+        }
         let relays = match config.relay.as_deref().unwrap_or("auto") {
             "auto" | "" => RelayMode::Default,
             "off" => RelayMode::Disabled,
@@ -113,7 +133,11 @@ impl Node {
             };
             let builder = builder
                 .secret_key(key.clone())
-                .alpns(vec![ALPN.to_vec()])
+                .alpns(if incoming == Incoming::Disabled {
+                    vec![]
+                } else {
+                    vec![ALPN.to_vec()]
+                })
                 .relay_mode(relays.clone());
             if config.relay_only {
                 builder.clear_ip_transports()
@@ -141,6 +165,7 @@ impl Node {
             db.update(|d| d.port = addr.port())?;
         }
         let node = Arc::new(Self {
+            incoming,
             config,
             ep,
             relays,
@@ -155,10 +180,12 @@ impl Node {
             stop: CancellationToken::new(),
             workers: Mutex::default(),
         });
-        node.workers
-            .lock()
-            .unwrap()
-            .push(tokio::spawn(node.clone().listen()));
+        if incoming != Incoming::Disabled {
+            node.workers
+                .lock()
+                .unwrap()
+                .push(tokio::spawn(node.clone().listen()));
+        }
         if monitor {
             node.workers
                 .lock()
@@ -209,6 +236,7 @@ impl Node {
     }
 
     pub async fn invite(&self, auto: bool) -> Result<Value> {
+        ensure!(self.incoming != Incoming::Disabled, "invitations disabled");
         let cancel = self.stop.child_token();
         {
             let mut access = self.access.lock().unwrap();
@@ -549,6 +577,7 @@ impl Node {
                     Reply::Denied
                 }
             }
+            Hello::Send { .. } if self.incoming != Incoming::Receive => Reply::Denied,
             Hello::Send { summary } => {
                 summary.validate()?;
                 if self.activity.lock().unwrap().receiving(id) {

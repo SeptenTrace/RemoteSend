@@ -180,3 +180,32 @@ async fn cancelling_an_invitation_interrupts_relay_discovery() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn outbound_commands_never_enable_trusted_uploads() -> Result<()> {
+    use remotesend::Incoming;
+    let dir = tempdir()?;
+    let a = Node::start(config(dir.path(), "sender"), false).await?;
+    let receiver = config(dir.path(), "cli");
+    let b = Node::start_with_policy(receiver.clone(), false, Incoming::PairingOnly).await?;
+    a.pair(&ticket(&b, true).await?, "", true).await?;
+    let source = dir.path().join("test.txt");
+    std::fs::write(&source, b"file")?;
+    let paths = std::slice::from_ref(&source);
+    assert!(a.send("cli", paths).await.is_err());
+    assert!(!receiver.inbox.exists());
+    b.close().await;
+    drop(b);
+
+    let b = Node::start_with_policy(receiver.clone(), false, Incoming::Disabled).await?;
+    assert!(b.invite(true).await.is_err());
+    b.refresh().await;
+    assert_eq!(b.status()["peers"][0]["online"], true);
+    b.send("sender", paths).await?;
+    assert_eq!(std::fs::read(a.config.inbox.join("test.txt"))?, b"file");
+    assert!(a.send("cli", paths).await.is_err());
+    assert!(!receiver.inbox.exists());
+    b.close().await;
+    a.close().await;
+    Ok(())
+}

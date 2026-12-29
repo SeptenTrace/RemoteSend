@@ -1,7 +1,7 @@
 //! CLI for scripts and interactive use. stdout is reserved for results.
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use remotesend::{Config, Node};
+use remotesend::{Config, Incoming, Node};
 use serde_json::{Value, json};
 use std::{io::Write, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep};
@@ -235,7 +235,12 @@ async fn execute(args: &Args) -> Result<()> {
         }),
         relay_only: !offline && args.relay_only,
     };
-    let node = Node::start(config, false).await?;
+    let incoming = match args.cmd {
+        Cmd::Receive { .. } | Cmd::Invite { receive: true, .. } => Incoming::Receive,
+        Cmd::Invite { .. } => Incoming::PairingOnly,
+        _ => Incoming::Disabled,
+    };
+    let node = Node::start_with_policy(config, false, incoming).await?;
     let outcome = run(args, &node).await;
     node.close().await;
     outcome
