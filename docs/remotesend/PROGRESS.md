@@ -2,6 +2,12 @@
 
 **0.1.2 preview · 2026-12-30.** The scope below records what each test actually covered. A successful build alone does not establish device compatibility.
 
+## LocalSend compatibility and off-site Wi-Fi · 2026-12-30
+
+* **Installed Mac apps.** LocalSend 1.19.2 and RemoteSend 0.1.2 each answered a local HTTPS request to `/api/localsend/v2/info` on their respective ports 53317 and 53319. Both reported protocol 2.2 and presented certificates matching their own reported fingerprints. The apps keep separate settings, identities and histories.
+* **LAN regression tests.** All 47 Rust checks passed across `discovery`, `v2_server` and `v2_tls_pinning`, covering discovery, registration, uploads and a simulated LocalSend 1.17 sender. Six Flutter tests passed for manual addresses, port selection and device identity. A bidirectional transfer between the installed Mac and phone GUIs with the original apps closed remains unverified. See the [migration checklist](QUICKSTART.zh-CN.md#从-localsend-切换).
+* **Off-site Wi-Fi.** The device owner reported a successful direct IPv4 connection between the home computer and a phone on another Wi-Fi network. No transfer receipt or timing accompanied the report. A later reachability check from the Mac timed out after 21 seconds without sending a file. The phone's network and app state at that later check were unknown. Sustained throughput, path changes during a transfer and cellular direct connectivity remain open.
+
 ## Large-file recovery · 0.1.2
 
 * **Transfer policy.** Normal sends keep automatic routing. The optional CLI and MCP direct-start check waits for a selected IP path on each upload connection. A public relay-only check between two disposable CLI profiles delivered three bytes with ordinary settings. A second guarded send returned `direct_required`, published no file and wrote no file content at the receiver. Live path migration remains possible after a successful start.
