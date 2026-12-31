@@ -16,6 +16,7 @@ import 'package:localsend_app/pages/remote/remote_tab.dart';
 import 'package:localsend_app/pages/tabs/receive_tab.dart';
 import 'package:localsend_app/pages/tabs/send_tab.dart';
 import 'package:localsend_app/pages/tabs/settings_tab.dart';
+import 'package:localsend_app/provider/security_provider.dart';
 import 'package:localsend_app/provider/selection/selected_sending_files_provider.dart';
 import 'package:localsend_app/provider/settings_provider.dart';
 import 'package:localsend_app/provider/tv_provider.dart';
@@ -70,6 +71,7 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> with Refena {
   bool _dragAndDropIndicator = false;
   late final _remote = RemoteSession(
+    profile: Platform.isMacOS ? RemoteSession.macProfile : null,
     onNewRequest: _notifyRemote,
     onReceived: _notifyReceived,
     // Subscribe to Android's transport events, independent of LAN interface filters and IPv4 addresses.
@@ -216,8 +218,11 @@ class _HomePageState extends State<HomePage> with Refena {
                       physics: const NeverScrollableScrollPhysics(),
                       children: [
                         const ReceiveTab(),
-                        const SendTab(),
-                        RemoteTab(session: _remote),
+                        ListenableBuilder(
+                          listenable: _remote,
+                          builder: (_, _) => SendTab(remote: _remote),
+                        ),
+                        RemoteTab(session: _remote, lanFingerprint: context.watch(securityProvider).certificateHash),
                         const SettingsTab(),
                       ],
                     ),

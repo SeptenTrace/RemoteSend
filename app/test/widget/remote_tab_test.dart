@@ -5,9 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:localsend_app/model/cross_file.dart';
 import 'package:localsend_app/pages/remote/remote_inbox.dart';
 import 'package:localsend_app/pages/remote/remote_session.dart';
 import 'package:localsend_app/pages/remote/remote_tab.dart';
+import 'package:localsend_isolates/model/file_type.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _peer = {'id': 'abc123', 'name': 'Tablet', 'auto_accept': false, 'online': true, 'route': 'relay'};
@@ -98,6 +100,40 @@ Future<void> _tap(WidgetTester tester, Finder finder) async {
 }
 
 void main() {
+  testWidgets('shared profile keeps the inbox, refuses a missing bookmark and rolls back explicitly', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final backend = _Backend();
+    String? shared;
+    var inaccessible = false;
+    final session = RemoteSession(
+      command: backend.call,
+      getPaths: () async => (home: '/desktop', inbox: '/inbox'),
+      profile: (method) async {
+        if (method == 'selectRemoteProfile') shared = '/cli';
+        if (method == 'resetRemoteProfile') shared = null;
+        if (inaccessible) throw StateError('profile unavailable');
+        return shared;
+      },
+    );
+    addTearDown(session.dispose);
+    await session.chooseProfile(false);
+    await session.enable('Mac', 'off');
+    expect(backend.last('start'), containsPair('home', '/cli'));
+    expect(backend.last('start'), containsPair('shared', true));
+    expect(backend.last('start'), containsPair('inbox', '/inbox'));
+    await session.disable();
+    inaccessible = true;
+    await session.enable('Mac', 'off');
+    expect(session.status, isNull);
+    expect(backend.calls.where((c) => c['op'] == 'start'), hasLength(1));
+    inaccessible = false;
+    await session.chooseProfile(true);
+    await session.enable('Mac', 'off');
+    expect(backend.last('start'), containsPair('home', '/desktop'));
+    expect(backend.last('start').containsKey('shared'), false);
+    await session.disable();
+  });
+
   late _Backend backend;
 
   setUp(() {
@@ -764,6 +800,48 @@ void main() {
     await _tap(tester, find.text('Forget'));
     expect(backend.last('forget'), {'op': 'forget', 'peer': 'abc123'});
     expect(find.text('Tablet'), findsNothing);
+    session.dispose();
+  });
+
+  testWidgets('same row uses the selected file on paired fallback and never replays a LAN handoff', (tester) async {
+    final session = backend.session();
+    await session.enable('Desk', '');
+    var lan = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RemotePeerTile(
+            session: session,
+            peer: session.status!.peers.single,
+            sendLan: () async => lan,
+            selected: const [
+              CrossFile(
+                name: 'sample',
+                fileType: FileType.other,
+                size: 3,
+                thumbnail: null,
+                asset: null,
+                path: '/data/sample',
+                bytes: null,
+                lastModified: null,
+                lastAccessed: null,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await _tap(tester, find.byTooltip('Send files to Tablet'));
+    expect(find.text('Send'), findsNothing);
+    lan = false;
+    await _tap(tester, find.byTooltip('Send files to Tablet'));
+    expect(find.textContaining('sample'), findsOneWidget);
+    await _tap(tester, find.text('Send'));
+    expect(backend.calls.where((c) => c['op'] == 'send').single, {
+      'op': 'send',
+      'peer': 'abc123',
+      'paths': ['/data/sample'],
+    });
     session.dispose();
   });
 

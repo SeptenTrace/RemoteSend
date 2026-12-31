@@ -24,6 +24,8 @@ pub(crate) struct Peer {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct State {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lan: BTreeMap<EndpointId, String>,
     pub port: u16,
     #[serde(default)]
     pub port_v6: u16,
@@ -110,7 +112,7 @@ fn check_profile(home: &Path) -> Result<()> {
     Ok(())
 }
 impl Store {
-    pub fn open(home: &Path) -> Result<(Self, SecretKey)> {
+    pub fn open(home: &Path, existing: bool) -> Result<(Self, SecretKey)> {
         ensure!(home.is_absolute(), "profile must use an absolute path");
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -118,7 +120,9 @@ impl Store {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder.recursive(true).create(home)?;
+        if !existing {
+            builder.recursive(true).create(home)?;
+        }
         check_profile(home)?;
         let mut options = File::options();
         #[cfg(unix)]
@@ -135,6 +139,12 @@ impl Store {
         exclusive(&lock).context("cannot lock profile (is another instance running?)")?;
         let path = home.join("devices.json");
         let secret = home.join("identity.key");
+        if existing {
+            ensure!(
+                secret.is_file() && path.is_file(),
+                "missing shared identity or pairing database"
+            );
+        }
         let key = if secret.try_exists()? {
             let bytes: [u8; 32] = fs::read(secret)?
                 .try_into()

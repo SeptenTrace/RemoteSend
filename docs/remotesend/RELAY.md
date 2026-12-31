@@ -12,7 +12,7 @@ Collect the **full public device ID** for each profile. In the app, enable Remot
 remotesend --json identity
 ```
 
-The desktop app and CLI have separate profiles by default. If using both, allowlist both IDs. Keep each profile's `identity.key` on that device. A public ID is 64 lowercase hexadecimal characters. Copy it from the device itself and confirm the ID with its owner. Never upload a pairing invitation or private key to the server.
+The desktop app and CLI have separate profiles by default. Allowlist each distinct identity you intend to use. A [shared Mac profile](CLI.md#share-a-mac-profile) needs only one ID. Keep each profile's `identity.key` on that device. A public ID is 64 lowercase hexadecimal characters. Copy it from the device itself and confirm the ID with its owner. Never upload a pairing invitation or private key to the server.
 
 ## 2. Get the relay
 

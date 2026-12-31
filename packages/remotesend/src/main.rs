@@ -210,16 +210,7 @@ async fn run(args: &Args, node: &Arc<Node>) -> Result<()> {
             let mut result = node
                 .send_with_policy(to, files, *require_direct_start)
                 .await?;
-            let bytes: u64 = result["files"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|f| f["size"].as_u64().unwrap() - f["resumed"].as_u64().unwrap())
-                .sum();
-            result["bytes_sent"] = json!(bytes);
-            let written = result["payload_bytes_written"].as_u64().unwrap();
-            result["bytes_per_second"] =
-                json!((written as f64 / start.elapsed().as_secs_f64()) as u64);
+            metrics(&mut result, start);
             result
         }
         Cmd::Receive { once } => return listen(node, j, *once).await,
@@ -235,12 +226,61 @@ async fn run(args: &Args, node: &Arc<Node>) -> Result<()> {
     emit(j, output);
     Ok(())
 }
+fn metrics(result: &mut Value, start: Instant) {
+    let bytes: u64 = result["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["size"].as_u64().unwrap() - f["resumed"].as_u64().unwrap())
+        .sum();
+    result["bytes_sent"] = json!(bytes);
+    let written = result["payload_bytes_written"].as_u64().unwrap();
+    result["bytes_per_second"] = json!((written as f64 / start.elapsed().as_secs_f64()) as u64);
+}
 async fn execute(args: &Args) -> Result<()> {
     let home = args
         .home
         .clone()
         .or_else(|| dirs::config_dir().map(|d| d.join("RemoteSend-CLI")))
         .context("specify --home")?;
+    #[cfg(unix)]
+    {
+        use remotesend::local::{Request, call};
+        let request = match &args.cmd {
+            Cmd::Identity => Some(Request::Identity),
+            Cmd::Devices if !args.relay_only => Some(Request::Devices),
+            Cmd::Probe {
+                to,
+                wait,
+                ipv6_only: false,
+            } if !args.relay_only => Some(Request::Probe {
+                to: to.clone(),
+                wait: *wait,
+            }),
+            Cmd::Send {
+                to,
+                files,
+                require_direct_start,
+                ipv6_only: false,
+            } if !args.relay_only => Some(Request::Send {
+                to: to.clone(),
+                files: files.clone(),
+                require_direct_start: *require_direct_start,
+            }),
+            _ => None,
+        };
+        let start = Instant::now();
+        if let Some(request) = request
+            && let Some(mut result) =
+                call(&std::path::absolute(&home)?, &args.relay, request).await?
+        {
+            if matches!(args.cmd, Cmd::Send { .. }) {
+                metrics(&mut result, start);
+            }
+            emit(args.json, result);
+            return Ok(());
+        }
+    }
     let inbox = args
         .inbox
         .clone()

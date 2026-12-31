@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:localsend_app/util/native/directories.dart';
 import 'package:localsend_isolates/remote.dart';
@@ -63,6 +64,7 @@ class RemoteStatus {
   final String inbox;
   final bool relayConnected;
   final bool inviting;
+  final Map<String, String> lan;
   final List<RemotePeer> peers;
   final List<ReceiveRequest> pending;
   final List<RemoteMap> transfers;
@@ -73,6 +75,10 @@ class RemoteStatus {
       inbox = status['inbox'] as String,
       relayConnected = status['relay_connected'] == true,
       inviting = status['inviting'] == true,
+      lan = {
+        for (final p in status['peers'] as List)
+          if (p['lan'] is String) p['id'] as String: p['lan'] as String,
+      },
       peers = [
         for (final p in status['peers'] as List)
           (
@@ -129,6 +135,7 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
 
   final Future<RemoteMap> Function(RemoteMap) _command;
   final Future<RemotePaths> Function() _getPaths;
+  final Future<String?> Function(String)? _profile;
   final Stream<void> Function()? _networkChanges;
   StreamSubscription<void>? _networkListener;
   Timer? _networkDebounce;
@@ -161,10 +168,12 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
   RemoteSession({
     Future<RemoteMap> Function(RemoteMap) command = remoteCommand,
     Future<RemotePaths> Function() getPaths = _paths,
+    Future<String?> Function(String)? profile,
     Stream<void> Function()? networkChanges,
     this.onNewRequest,
     this.onReceived,
   }) : _command = command,
+       _profile = profile,
        _networkChanges = networkChanges,
        _getPaths = getPaths {
     WidgetsBinding.instance.addObserver(this);
@@ -204,6 +213,8 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
       _restartAllowed = restoreOnLaunch;
       if (_restartAllowed && !_disposed) {
         await _start();
+      } else if (!_disposed) {
+        sharedHome = await _profile?.call('remoteProfile');
       }
     } catch (e) {
       error = e.toString();
@@ -238,10 +249,42 @@ class RemoteSession extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  static Future<String?> macProfile(String method) => const MethodChannel('main-delegate-channel').invokeMethod<String>(method);
+  bool get supportsSharing => _profile != null;
+  String? sharedHome;
+
+  Future<void> chooseProfile(bool reset) async {
+    if (changing || status != null || _disposed) return;
+    changing = true;
+    _publish();
+    try {
+      if (restoreOnLaunch) throw StateError('Disable automatic startup before switching profiles');
+      final selected = await _profile!(reset ? 'resetRemoteProfile' : 'selectRemoteProfile');
+      if (reset || selected != null) {
+        sharedHome = selected;
+        error = null;
+      }
+    } catch (e) {
+      error = e.toString();
+    } finally {
+      changing = false;
+      _publish();
+    }
+  }
+
   Future<void> _start() async {
     final paths = await _getPaths();
     if (_disposed) return;
-    final result = await _command({'op': 'start', 'name': name, 'home': paths.home, 'inbox': paths.inbox, if (relay.isNotEmpty) 'relay': relay});
+    sharedHome = await _profile?.call('remoteProfile');
+    if (_disposed) return;
+    final result = await _command({
+      'op': 'start',
+      'name': name,
+      'home': sharedHome ?? paths.home,
+      if (sharedHome != null) 'shared': true,
+      'inbox': paths.inbox,
+      if (relay.isNotEmpty) 'relay': relay,
+    });
     if (_disposed) return;
     status = RemoteStatus(result);
     _watchNetwork();

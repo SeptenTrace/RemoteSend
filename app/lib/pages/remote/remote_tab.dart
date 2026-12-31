@@ -1,7 +1,10 @@
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart' show NumberFormat;
+import 'package:localsend_app/model/cross_file.dart';
 import 'package:localsend_app/pages/remote/remote_dialogs.dart';
 import 'package:localsend_app/pages/remote/remote_inbox.dart';
 import 'package:localsend_app/pages/remote/remote_session.dart';
@@ -32,7 +35,8 @@ String _failure(BuildContext context, String error) {
 class RemoteTab extends StatelessWidget {
   final RemoteSession session;
 
-  const RemoteTab({required this.session});
+  final String? lanFingerprint;
+  const RemoteTab({required this.session, this.lanFingerprint});
 
   @override
   Widget build(BuildContext context) {
@@ -93,8 +97,30 @@ class RemoteTab extends StatelessWidget {
                   }
                 },
               ),
+              if (session.supportsSharing && !session.restoreOnLaunch) ...[
+                Text(session.sharedHome ?? tr('Desktop profile', '桌面独立身份')),
+                TextButton(
+                  onPressed: () => session.chooseProfile(false),
+                  child: Text(tr('Use existing RemoteSend-CLI folder', '使用已有 RemoteSend-CLI 文件夹')),
+                ),
+                TextButton(onPressed: () => session.chooseProfile(true), child: Text(tr('Restore desktop profile', '恢复桌面独立身份'))),
+                Text(
+                  tr(
+                    'Enabling this profile activates its existing receive grants. The desktop inbox stays unchanged.',
+                    '启用后将沿用所选身份的自动收件授权，桌面收件箱保持不变。',
+                  ),
+                ),
+              ],
               _Setup(session: session),
             ] else if (state != null) ...[
+              if (session.supportsSharing && session.sharedHome == null)
+                Text(
+                  tr(
+                    'Desktop profile · To use the CLI profile, wait for transfers to finish and turn off remote transfers first.',
+                    '当前使用独立身份。要共用 CLI 身份，请在传输结束后先关闭跨网传输。',
+                  ),
+                ),
+              if (session.sharedHome != null) Text(tr('Shared with CLI · ${session.sharedHome}', '与 CLI 共用 · ${session.sharedHome}')),
               for (final request in state.pending) _ReceivePrompt(key: ValueKey(request.id), request: request, session: session, state: state),
               OutlinedButton.icon(
                 onPressed: () => showInbox(context, state.inbox, changes: session.inboxRevision),
@@ -132,6 +158,12 @@ class RemoteTab extends StatelessWidget {
                         ],
                       ),
                       const SizedBox(height: 8),
+                      if (lanFingerprint != null)
+                        ExpansionTile(
+                          tilePadding: EdgeInsets.zero,
+                          title: Text(tr('Verify device IDs', '核对设备标识')),
+                          children: [SelectableText('RemoteSend\n${state.id}\n\nHTTPS · SHA-256\n$lanFingerprint')],
+                        ),
                       _RelayStatus(session: session, state: state),
                       const SizedBox(height: 12),
                       Wrap(
@@ -163,7 +195,7 @@ class RemoteTab extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(vertical: 14),
                   child: Text(tr('Invite your other device once to send files across networks.', '邀请另一台设备配对，即可跨网络发送文件。')),
                 ),
-              for (final peer in state.peers) _PeerTile(key: ValueKey(peer.id), session: session, peer: peer),
+              for (final peer in state.peers) RemotePeerTile(key: ValueKey(peer.id), session: session, peer: peer),
               const SizedBox(height: 14),
               Text(tr('Transfers', '传输记录'), style: Theme.of(context).textTheme.titleMedium),
               if (state.transfers.isEmpty) Text(tr('No transfers this session.', '本次启动后暂无传输。')),
@@ -300,17 +332,29 @@ class _SetupState extends State<_Setup> {
   }
 }
 
-class _PeerTile extends StatefulWidget {
+class RemotePeerTile extends StatefulWidget {
   final RemoteSession session;
   final RemotePeer peer;
 
-  const _PeerTile({required this.session, required this.peer, super.key});
+  final List<CrossFile> selected;
+  final Future<bool> Function()? sendLan;
+  final Future<void> Function()? link;
+  final bool linked;
+  const RemotePeerTile({
+    required this.session,
+    required this.peer,
+    this.selected = const [],
+    this.sendLan,
+    this.link,
+    this.linked = false,
+    super.key,
+  });
 
   @override
-  State<_PeerTile> createState() => _PeerTileState();
+  State<RemotePeerTile> createState() => _RemotePeerTileState();
 }
 
-class _PeerTileState extends State<_PeerTile> {
+class _RemotePeerTileState extends State<RemotePeerTile> {
   bool _busy = false;
 
   Future<void> _action(String action) async {
@@ -320,9 +364,13 @@ class _PeerTileState extends State<_PeerTile> {
     setState(() => _busy = true);
     try {
       if (action == 'send') {
-        final selection = await FilePicker.pickFiles(allowMultiple: true, withData: false);
+        if (widget.sendLan != null && await widget.sendLan!()) return;
+        if (!mounted) return;
+        final selection = widget.selected.isEmpty
+            ? await FilePicker.pickFiles(allowMultiple: true, withData: false)
+            : FilePickerResult([for (final f in widget.selected) PlatformFile(name: f.name, size: f.size, path: f.path)]);
         if (!mounted || selection == null || selection.files.isEmpty) return;
-        if (selection.paths.contains(null)) {
+        if (selection.paths.any((p) => p == null || !File(p).isAbsolute)) {
           context.showSnackBar(context.trRemote('Some files are unavailable. Select local copies.', '部分文件不可用，请选择本地副本。'));
           return;
         }
@@ -345,6 +393,10 @@ class _PeerTileState extends State<_PeerTile> {
           final delivered = n == 1 ? 'Delivered 1 file to ${peer.name}' : 'Delivered $n files to ${peer.name}';
           context.showSnackBar(context.trRemote(delivered, '已向 ${peer.name} 送达 $n 个文件'));
         }
+      } else if (action == 'link') {
+        await widget.link!();
+      } else if (action == 'unlink') {
+        await session.run({'op': 'unlink_lan', 'peer': peer.id});
       } else if (action == 'forget') {
         if (await confirmRemote(
           context,
@@ -403,11 +455,14 @@ class _PeerTileState extends State<_PeerTile> {
                       ? tr('Reconnecting…', '正在重连…')
                       : online
                       ? '${tr('Online', '在线')} · $pathLabel'
+                      : widget.sendLan != null
+                      ? tr('Paired channel offline', '配对通道离线')
                       : tr('Offline', '离线'),
                   style: TextStyle(
                     color: online && !reconnecting ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
                 ),
+                if (widget.sendLan != null) Text(tr('LAN found · checked on send', '已发现局域网路径 · 发送前验证')),
                 Text(
                   '${shortId(peer.id)} · ${peer.autoAccept ? tr('Auto-accept', '自动接收') : tr('Ask each time', '每次询问')}',
                   style: Theme.of(context).textTheme.bodySmall,
@@ -431,6 +486,8 @@ class _PeerTileState extends State<_PeerTile> {
             tooltip: tr('Manage ${peer.name}', '管理 ${peer.name}'),
             onSelected: _action,
             itemBuilder: (_) => [
+              if (widget.link != null) PopupMenuItem(value: 'link', child: Text(tr('Link LAN certificate', '关联局域网证书'))),
+              if (widget.linked) PopupMenuItem(value: 'unlink', child: Text(tr('Unlink LAN certificate', '解除局域网关联'))),
               PopupMenuItem(value: 'trust', child: Text(peer.autoAccept ? tr('Ask each time', '每次询问') : tr('Enable auto-accept', '开启自动接收'))),
               PopupMenuItem(value: 'copy', child: Text(tr('Copy device ID', '复制设备 ID'))),
               PopupMenuItem(value: 'forget', child: Text(tr('Forget device', '取消配对'))),

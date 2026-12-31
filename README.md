@@ -32,7 +32,7 @@ With 0.1.2 on both devices, an auto-accepted upload can reconnect twice after ne
 
 For large files, add `--require-direct-start` to `send` or set `require_direct_start` in the [Codex tool](integrations/mcp/README.md). This permits relay-assisted setup and waits for a direct path before writing new content on each connection. A later network change can still move the connection to a relay. Use `--relay off` for a fully direct session without relay assistance.
 
-The app and CLI have separate identities. A CLI profile has one owner at a time. To receive on a computer, pair its receiving profile and enable auto-accept for the chosen peer, then keep `remotesend --json receive` running. Without that permission the headless receiver rejects the transfer. `devices` and `send` will never enable incoming file delivery. See [CLI operations and limits](docs/remotesend/CLI.md).
+On macOS, the desktop can [use an existing CLI identity](docs/remotesend/CLI.md#share-a-mac-profile) and serve the CLI and Codex while it receives. Separate identities remain the default until you select the folder. A CLI profile has one owner at a time. To receive on a computer, pair its receiving profile and enable auto-accept for the chosen peer, then keep `remotesend --json receive` running. Without that permission the headless receiver rejects the transfer. `devices` and `send` will never enable incoming file delivery. See [CLI operations and limits](docs/remotesend/CLI.md).
 
 ## Give an agent a restricted outbox
 

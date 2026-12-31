@@ -18,7 +18,13 @@ On the other device, run `remotesend --json --name Desktop pair --as Laptop` and
 | `invite --auto-accept --receive` | Pair, grant unattended delivery to the pairing peer and leave the receiver running. Use only for a private, verified invitation. |
 | `forget ID` | Remove the peer from this profile. Revoke on both sides if access is no longer wanted. |
 
-A profile is exclusively locked. Stop a running CLI receiver before changing its policy. Use separate profiles to run a listener and a sending agent concurrently. Pair both profiles if needed. The desktop GUI uses a separate profile and can stay open. The app monitors online state while remote mode is enabled. CLI `devices` returns a point-in-time probe. A failed probe does not erase pairing.
+## Share a Mac profile
+
+When idle, turn off remote transfers in the Mac app. Select **Use existing RemoteSend-CLI folder**, grant access to the exact existing private directory (normally `~/Library/Application Support/RemoteSend-CLI`, mode 0700), match the CLI relay setting and enable remote transfers. Check **Verify device IDs** against `remotesend --json identity`. The app remembers a security-scoped folder bookmark. The old desktop profile stays in place. The selected profile's receive grants now apply to the desktop inbox. To switch back, turn off remote transfers when idle, select **Restore desktop profile**, and re-enable. Changes stay with the profile that made them.
+
+The desktop holds the exclusive profile lock and runs one monitored endpoint. Matching CLI builds use a same-UID Unix socket inside that private directory for `identity`, `devices`, `probe` and `send`. Files are staged under temporary `.sender-*` directories using hard links or copies. A forced kill may leave staging behind. Inspect only when idle. A long custom path can exceed the macOS Unix socket path limit. No network control port is exposed. After a request is submitted, a socket failure is never retried by starting a new sender.
+
+Pairing, trust, cancellation and receiving remain desktop operations while shared. Standalone commands requiring exclusive access, including `--ipv6-only` and `--relay-only`, fail while the desktop owns the profile. Mismatched relay policies fail closed. The direct-start gate works over IPC. When the desktop releases the profile the CLI can operate standalone again. A separate headless CLI receiver still requires exclusive access. The app monitors online state while remote mode is enabled. CLI `devices` returns a point-in-time probe. A failed probe does not erase pairing.
 
 ## Check a direct path
 

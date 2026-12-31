@@ -40,6 +40,8 @@ async fn command(v: Value) -> Result<Value> {
             APP.get().is_some(),
             "Android network context is not initialized"
         );
+        #[cfg(target_os = "macos")]
+        let shared = v["shared"].as_bool() == Some(true);
         let mut config: Config = serde_json::from_value(v)?;
         config.name = config.name.trim().to_owned();
         if let Some(active) = &*slot {
@@ -49,6 +51,13 @@ async fn command(v: Value) -> Result<Value> {
             );
             return Ok(active.node.status());
         }
+        #[cfg(target_os = "macos")]
+        let node = if shared {
+            Node::start_shared(config).await?
+        } else {
+            Node::start(config, true).await?
+        };
+        #[cfg(not(target_os = "macos"))]
         let node = Node::start(config, true).await?;
         let result = node.status();
         *slot = Some(Running {
@@ -108,6 +117,14 @@ async fn dispatch(node: &Node, op: &str, v: &Value) -> Result<Value> {
         "send" => {
             let paths: Vec<std::path::PathBuf> = serde_json::from_value(v["paths"].clone())?;
             node.send(text("peer")?, &paths).await
+        }
+        "link_lan" => {
+            node.link_lan(text("peer")?, Some(text("fingerprint")?))?;
+            Ok(json!({}))
+        }
+        "unlink_lan" => {
+            node.link_lan(text("peer")?, None)?;
+            Ok(json!({}))
         }
         "trust" | "forget" => {
             node.change(text("peer")?, (op == "trust").then_some(auto))?;

@@ -482,6 +482,55 @@ os.execv(sys.argv[2], sys.argv[2:])
                 peer.terminate()
             await peer.wait()
 
+    @unittest.skipUnless(
+        sys.platform == "darwin" and os.getenv("REMOTESEND_TEST_CLI") and os.getenv("REMOTESEND_TEST_BRIDGE"),
+        "set REMOTESEND_TEST_CLI and REMOTESEND_TEST_BRIDGE for desktop IPC",
+    )
+    async def test_desktop_owns_profile_during_stdio(self):
+        import ctypes
+
+        lib = ctypes.CDLL(os.environ["REMOTESEND_TEST_BRIDGE"])
+        lib.remotesend_command_v1.argtypes = [ctypes.c_char_p]
+        lib.remotesend_command_v1.restype = ctypes.c_void_p
+        lib.remotesend_free_v1.argtypes = [ctypes.c_void_p]
+        lib.remotesend_free_v1.restype = None
+
+        def desktop(op, **fields):
+            ptr = lib.remotesend_command_v1(json.dumps(dict(op=op, **fields)).encode())
+            try:
+                reply = json.loads(ctypes.string_at(ptr))
+                self.assertTrue(reply["ok"], reply.get("error"))
+                return reply["data"]
+            finally:
+                lib.remotesend_free_v1(ptr)
+
+        cli = Path(os.environ["REMOTESEND_TEST_CLI"]).resolve(strict=True)
+        # Short socket path even under the macOS per-user temporary directory.
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            sender = Path(tmp).resolve() / "sender"
+            inbox = self.root / "phone" / "inbox"
+            async with self.receiver(cli, sender, inbox) as (_, device):
+                state = desktop("start", shared=True, home=str(sender), name="Mac",
+                                inbox=str(self.root / "desktop-inbox"), relay="off")
+                try:
+                    self.assertEqual(state["peers"][0]["id"], device)
+                    async with self.session(cli, sender, device) as session:
+                        for target, path in [(OTHER, "--help"), (device, "../profile/identity.key")]:
+                            result = await session.call_tool("remotesend_send", {"device_id": target, "files": [path]})
+                            self.assertTrue(result.is_error)
+                        self.assertEqual(list(inbox.iterdir()), [])
+                        result = await session.call_tool("remotesend_send", {
+                            "device_id": device, "files": ["--help"], "require_direct_start": True,
+                        })
+                        self.assertFalse(result.is_error, result)
+                        self.assertEqual(result.structured_content["bytes_sent"], 6)
+                        self.assertEqual((inbox / "--help").read_bytes(), b"sample")
+                        self.assertEqual(desktop("status")["transfers"][0]["peer"], device)
+                        self.assertFalse(list(sender.glob(".sender-*")))
+                finally:
+                    desktop("stop")
+                self.assertFalse((sender / "sender-v1.sock").exists())
+
     @unittest.skipUnless(os.environ.get("REMOTESEND_TEST_CLI"), "set REMOTESEND_TEST_CLI for real QUIC")
     async def test_real_cli_over_stdio(self):
         cli = Path(os.environ["REMOTESEND_TEST_CLI"]).resolve(strict=True)

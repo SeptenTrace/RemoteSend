@@ -144,8 +144,45 @@ class AppDelegate: FlutterAppDelegate {
     }
     
     // START: handle opened files
+    private var sharedProfile: URL?
+
+    private func resolveProfile() throws -> String? {
+        if let url = sharedProfile { return url.path }
+        guard let data = UserDefaults.standard.data(forKey: "remoteProfileBookmark") else { return nil }
+        var stale = false
+        let url = try URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI],
+                          relativeTo: nil, bookmarkDataIsStale: &stale)
+        guard url.startAccessingSecurityScopedResource() else { throw CocoaError(.fileReadNoPermission) }
+        sharedProfile = url
+        return url.path
+    }
+
     @MainActor private func handleFlutterCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
+        case "remoteProfile", "selectRemoteProfile", "resetRemoteProfile":
+            do {
+                if call.method == "selectRemoteProfile" {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true
+                    panel.canChooseFiles = false
+                    panel.message = "Select the existing RemoteSend-CLI folder (⌘⇧G → ~/Library/Application Support/RemoteSend-CLI)"
+                    guard panel.runModal() == .OK, let url = panel.url else { result(nil); return }
+                    guard ["identity.key", "devices.json"].allSatisfy({
+                        FileManager.default.fileExists(atPath: url.appendingPathComponent($0).path)
+                    }) else { throw CocoaError(.fileReadNoSuchFile) }
+                    let data = try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+                    UserDefaults.standard.set(data, forKey: "remoteProfileBookmark")
+                    sharedProfile?.stopAccessingSecurityScopedResource()
+                    sharedProfile = nil
+                } else if call.method == "resetRemoteProfile" {
+                    UserDefaults.standard.removeObject(forKey: "remoteProfileBookmark")
+                    sharedProfile?.stopAccessingSecurityScopedResource()
+                    sharedProfile = nil
+                }
+                result(try resolveProfile())
+            } catch {
+                result(FlutterError(code: "PROFILE", message: error.localizedDescription, details: nil))
+            }
         case "methodChannelInitialized":
             /// Any call to the channel is dropped until methodChannelInitialized is called from Flutter
             isMethodChannelInitialized = true

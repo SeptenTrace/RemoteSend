@@ -1,5 +1,7 @@
 //! One engine for the native app and the CLI. LAN protocol v2 remains separate.
 mod activity;
+#[cfg(unix)]
+pub mod local;
 mod path;
 mod store;
 pub mod transfer;
@@ -96,7 +98,7 @@ impl Node {
         monitor: bool,
         incoming: Incoming,
     ) -> Result<Arc<Self>> {
-        Self::start_inner(config, monitor, incoming, false).await
+        Self::start_inner(config, monitor, incoming, false, false).await
     }
 
     /// A diagnostic sender with no IPv4 socket, public discovery or relay.
@@ -108,7 +110,7 @@ impl Node {
             "IPv6-only is incompatible with a forced or custom relay"
         );
         config.relay = Some("off".into());
-        Self::start_inner(config, false, Incoming::Disabled, true).await
+        Self::start_inner(config, false, Incoming::Disabled, true, false).await
     }
 
     async fn start_inner(
@@ -116,10 +118,11 @@ impl Node {
         monitor: bool,
         incoming: Incoming,
         ipv6_only: bool,
+        existing: bool,
     ) -> Result<Arc<Self>> {
         config.name = label(&config.name)?;
         ensure!(config.inbox.is_absolute(), "inbox must be an absolute path");
-        let (mut db, key) = Store::open(&config.home)?;
+        let (mut db, key) = Store::open(&config.home, existing)?;
         if incoming == Incoming::Receive {
             std::fs::create_dir_all(&config.inbox)?;
             ensure!(config.inbox.symlink_metadata()?.is_dir(), "invalid inbox");
@@ -370,6 +373,7 @@ impl Node {
             "too many paired devices"
         );
         access.db.update(|d| {
+            d.lan.remove(&id);
             d.peers.insert(id, peer);
         })
     }
@@ -521,7 +525,7 @@ impl Node {
             let seen=a.seen.get(id).filter(|(at,_)|at.elapsed()<Duration::from_secs(55));
             let path = seen.map(|(_,path)| *path).unwrap_or_default();
             json!({"id":id.to_string(),"name":p.name,"auto_accept":p.auto_accept,"online":seen.is_some(),
-                "route":path.route(),"path":path})
+                "route":path.route(),"path":path,"lan":a.db.state.lan.get(id)})
         }).collect::<Vec<_>>();
         let pending = a
             .pending
@@ -532,6 +536,36 @@ impl Node {
         json!({"running":!self.stop.is_cancelled(),"id":self.id().to_string(),"name":self.config.name,
             "inviting":a.invite.as_ref().is_some_and(|i|i.expires>Instant::now()),"inbox":self.config.inbox,"relay_connected":self.ep.addr().relay_urls().next().is_some(),
             "peers":peers,"pending":pending,"transfers":activity.list()})
+    }
+
+    /// A user-verified, one-to-one link. Never grant receive rights across transports.
+    pub fn link_lan(&self, peer: &str, fingerprint: Option<&str>) -> Result<()> {
+        let mut a = self.access.lock().unwrap();
+        let id = a.db.resolve(peer)?.addr.id;
+        ensure!(id.to_string() == peer, "use the full paired ID");
+        if let Some(fp) = fingerprint {
+            ensure!(
+                fp.len() == 64
+                    && fp
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase()),
+                "invalid TLS fingerprint"
+            );
+            ensure!(
+                !a.db
+                    .state
+                    .lan
+                    .iter()
+                    .any(|(key, value)| *key != id && value == fp),
+                "certificate already linked"
+            );
+        }
+        a.db.update(|d| {
+            d.lan.remove(&id);
+            if let Some(fp) = fingerprint {
+                d.lan.insert(id, fp.to_owned());
+            }
+        })
     }
 
     pub fn change(&self, peer: &str, auto: Option<bool>) -> Result<()> {
@@ -546,6 +580,7 @@ impl Node {
                 }
             } else {
                 d.peers.remove(&id);
+                d.lan.remove(&id);
             }
         })?;
         if auto.is_none() {
@@ -874,11 +909,80 @@ mod tests {
         }
     }
 
+    #[cfg(all(unix, feature = "cli"))]
+    #[tokio::test]
+    async fn shared_desktop_and_sender() -> Result<()> {
+        use local::{Request, call};
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let phone_dir = tempfile::tempdir()?;
+        let config = test_config(&dir);
+        let home = &config.home;
+        assert!(Node::start_shared(config.clone()).await.is_err());
+        assert!(!home.exists());
+        let desktop = Node::start(config.clone(), false).await?;
+        let id = desktop.id().to_string();
+        let phone = Node::start(test_config(&phone_dir), false).await?;
+        let to = phone.id().to_string();
+        let ticket = phone.invite(true).await?;
+        desktop
+            .pair(ticket["ticket"].as_str().unwrap(), "Phone", false)
+            .await?;
+        desktop.close().await;
+        drop(desktop);
+        let desktop = Node::start_shared(config.clone()).await?;
+        assert!(Store::open(home, true).is_err());
+        let (a, b) = tokio::join!(
+            call(home, "off", Request::Identity),
+            call(home, "off", Request::Devices)
+        );
+        assert_eq!(a?.unwrap()["id"], id);
+        let devices = b?.unwrap();
+        assert_eq!(devices["peers"][0]["id"], to);
+        assert!(devices.get("pending").is_none());
+        assert!(call(home, "auto", Request::Devices).await.is_err());
+        assert!(
+            serde_json::from_value::<Request>(json!({"op":"trust","auto_accept":true})).is_err()
+        );
+        assert!(desktop.link_lan("Phone", Some(&"A".repeat(64))).is_err());
+        assert!(desktop.link_lan(&to, Some("short")).is_err());
+        desktop.link_lan(&to, Some(&"A".repeat(64)))?;
+        let file = dir.path().join("sample.bin");
+        std::fs::write(&file, b"test")?;
+        let reply = call(
+            home,
+            "off",
+            Request::Send {
+                to: to.clone(),
+                files: vec![file],
+                require_direct_start: true,
+            },
+        )
+        .await?
+        .unwrap();
+        assert_eq!(reply["peer"], to);
+        assert_eq!(
+            std::fs::read(phone.config.inbox.join("sample.bin"))?,
+            b"test"
+        );
+        desktop.close().await;
+        drop(desktop);
+        assert!(call(home, "off", Request::Identity).await?.is_none());
+        let desktop = Node::start(config.clone(), false).await?;
+        assert_eq!(desktop.id().to_string(), id);
+        assert_eq!(desktop.status()["peers"][0]["lan"], "A".repeat(64));
+        assert_eq!(desktop.status()["peers"][0]["auto_accept"], false);
+        desktop.change(&to, None)?;
+        assert!(desktop.access.lock().unwrap().db.state.lan.is_empty());
+        desktop.close().await;
+        phone.close().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn profile_migration_and_port_conflict_preserve_the_other_family() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let config = test_config(&dir);
-        let (mut db, key) = Store::open(&config.home)?;
+        let (mut db, key) = Store::open(&config.home, false)?;
         db.update(|_| {})?;
         drop(db);
         std::fs::write(

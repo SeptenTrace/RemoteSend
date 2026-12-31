@@ -4,6 +4,10 @@ import 'package:localsend_app/config/theme.dart';
 import 'package:localsend_app/gen/strings.g.dart';
 import 'package:localsend_app/model/send_mode.dart';
 import 'package:localsend_app/pages/device_details_page.dart';
+import 'package:localsend_app/pages/remote/remote_dialogs.dart';
+import 'package:localsend_app/pages/remote/remote_session.dart';
+import 'package:localsend_app/pages/remote/remote_tab.dart';
+import 'package:localsend_app/pages/remote/unified_devices.dart';
 import 'package:localsend_app/pages/selected_files_page.dart';
 import 'package:localsend_app/pages/tabs/send_tab_vm.dart';
 import 'package:localsend_app/pages/troubleshoot_page.dart';
@@ -40,7 +44,8 @@ const _horizontalPadding = 15.0;
 final pickerOptions = FilePickerOption.getOptionsForPlatform();
 
 class SendTab extends StatelessWidget {
-  const SendTab();
+  final RemoteSession? remote;
+  const SendTab({this.remote});
 
   @override
   Widget build(BuildContext context) {
@@ -51,6 +56,9 @@ class SendTab extends StatelessWidget {
         final sizingInformation = SizingInformation(MediaQuery.sizeOf(context).width);
         final buttonWidth = sizingInformation.isDesktop ? BigButton.desktopWidth : BigButton.mobileWidth;
         final ref = context.ref;
+        final session = remote;
+        final status = session?.status;
+        final devices = UnifiedDevices(status, vm.nearbyDevices);
         return ResponsiveListView(
           padding: EdgeInsets.zero,
           children: [
@@ -174,7 +182,10 @@ class SendTab extends StatelessWidget {
                 Flexible(
                   child: Padding(
                     padding: const EdgeInsets.symmetric(vertical: 10),
-                    child: Text(t.sendTab.nearbyDevices, style: Theme.of(context).textTheme.titleMedium),
+                    child: Text(
+                      status == null ? t.sendTab.nearbyDevices : context.trRemote('Devices', '设备'),
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -200,7 +211,33 @@ class SendTab extends StatelessWidget {
                 ),
               ],
             ),
-            if (vm.nearbyDevices.isEmpty)
+            if (session != null && status != null)
+              for (final peer in status.peers)
+                Padding(
+                  key: ValueKey(peer.id),
+                  padding: const EdgeInsets.symmetric(horizontal: _horizontalPadding),
+                  child: RemotePeerTile(
+                    session: session,
+                    peer: peer,
+                    selected: vm.selectedFiles,
+                    linked: status.lan.containsKey(peer.id),
+                    link: devices.candidates.isEmpty ? null : () => devices.link(context, session, peer),
+                    sendLan: devices.paired[peer.id] == null
+                        ? null
+                        : () async {
+                            final device = devices.paired[peer.id]!;
+                            if (!await verifyLan(context, device)) return false;
+                            if (!context.mounted || session.status?.lan[peer.id] != device.fingerprint) return true;
+                            if (vm.sendMode == SendMode.multiple) {
+                              await vm.onTapDeviceMultiSend(context, device);
+                            } else {
+                              await vm.onTapDevice(context, device);
+                            }
+                            return true;
+                          },
+                  ),
+                ),
+            if (devices.nearby.isEmpty && (status?.peers.isEmpty ?? true))
               const Padding(
                 padding: EdgeInsets.only(bottom: 10, left: _horizontalPadding, right: _horizontalPadding),
                 child: Opacity(
@@ -208,12 +245,12 @@ class SendTab extends StatelessWidget {
                   child: DevicePlaceholderListTile(),
                 ),
               ),
-            ...vm.nearbyDevices.map((device) {
+            ...devices.nearby.map((device) {
               final favoriteEntry = vm.favoriteDevices.findDevice(device);
               return Padding(
                 padding: const EdgeInsets.only(bottom: 10, left: _horizontalPadding, right: _horizontalPadding),
                 child: Hero(
-                  tag: 'device-${device.ip}',
+                  tag: 'device-${device.fingerprint}',
                   child: vm.sendMode == SendMode.multiple
                       ? _MultiSendDeviceListTile(
                           device: device,
@@ -533,7 +570,10 @@ class _MultiSendDeviceListTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ref = context.ref;
-    final session = ref.watch(sendProvider).values.firstWhereOrNull((s) => s.target.ip == device.ip);
+    final session = ref
+        .watch(sendProvider)
+        .values
+        .firstWhereOrNull((s) => s.target.fingerprint == device.fingerprint && s.target.https == device.https);
     final String? info;
     final double? progress;
     if (session != null) {
